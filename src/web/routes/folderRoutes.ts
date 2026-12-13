@@ -12,7 +12,7 @@ import { recordFolderRunExchange } from '../../services/conversationPersistenceS
 import { RunStatus } from '../../types/stateStoreTypes.js';
 import { ChatResult } from '../../types/chatTypes.js';
 import { requireAdmin } from '../middleware/authMiddleware.js';
-import { resolveAllowedFolder } from '../../services/workspaceService.js';
+import { resolveAllowedFolder, getAvailableDrives } from '../../services/workspaceService.js';
 import { createChildLogger } from '../../logger/index.js';
 
 const router = express.Router();
@@ -34,12 +34,22 @@ router.use('/api/folder', requireAdmin);
 
 /**
  * GET /api/folder/browse?path=<dir>
- * Lists sub-directories under an allowed base so the UI can navigate to a folder.
+ * Lists sub-directories under an allowed base or accessible system drives so the UI can navigate.
  */
 router.get('/api/folder/browse', async (req, res) => {
   try {
     const base = config.folderAgent.browseRoot;
-    const target = req.query.path ? resolveAllowedFolder(req.query.path) : base;
+    const drives = base ? [] : getAvailableDrives();
+    let target: string;
+
+    if (req.query.path) {
+      target = resolveAllowedFolder(req.query.path);
+    } else if (base) {
+      target = base;
+    } else {
+      // Default to current working directory
+      target = process.cwd();
+    }
 
     const entries = await fs.readdir(target, { withFileTypes: true });
     const dirs = entries
@@ -47,7 +57,11 @@ router.get('/api/folder/browse', async (req, res) => {
       .map((entry) => ({ name: entry.name, path: path.join(target, entry.name) }))
       .sort((left, right) => left.name.localeCompare(right.name));
 
-    res.json({ base, current: target, parent: target === base ? null : path.dirname(target), dirs });
+    const isAtDriveRoot = path.dirname(target) === target;
+    const isAtConfiguredBase = !!base && target === base;
+    const parent = isAtConfiguredBase || isAtDriveRoot ? null : path.dirname(target);
+
+    res.json({ base: base ?? null, current: target, parent, dirs, drives });
   } catch (error: unknown) {
     handleJsonError(res, error, 'browse');
   }
@@ -68,16 +82,18 @@ router.get('/api/folder/status', async (req, res) => {
 
 /**
  * POST /api/folder/run
- * Body: { path, prompt, mode?: 'auto'|'manual', resume?: boolean, sessionId?: string }
+ * Body: { path, prompt, mode?: 'auto'|'manual', resume?: boolean, sessionId?: string, model?: string }
  * Streams the folder-agent run as SSE, including interactive approval requests.
  * When started from the chat UI, `sessionId` (owned by the caller) records the
  * prompt and final report into that conversation's history.
  */
 router.post('/api/folder/run', async (req, res) => {
-  const { path: requestedPath, prompt, mode, resume, sessionId } = req.body ?? {};
+  const { path: requestedPath, prompt, mode, resume, sessionId, model: requestedModel } = req.body ?? {};
   const userId = req.userId;
 
   let folder: string;
+  let activeModel = typeof requestedModel === 'string' && requestedModel.trim() ? requestedModel.trim() : undefined;
+
   try {
     folder = resolveAllowedFolder(requestedPath);
     if (!resume && (typeof prompt !== 'string' || !prompt.trim())) {
@@ -94,9 +110,18 @@ router.post('/api/folder/run', async (req, res) => {
         return;
       }
       // A session works on exactly one project — never run its prompt somewhere else
-      if (session.folderPath && path.resolve(session.folderPath) !== folder) {
-        res.status(409).json({ type: 'error', content: 'This session is bound to a different folder.' });
-        return;
+      if (session.folderPath) {
+        const bound = path.resolve(session.folderPath);
+        const sameFolder = process.platform === 'win32'
+          ? bound.toLowerCase() === folder.toLowerCase()
+          : bound === folder;
+        if (!sameFolder) {
+          res.status(409).json({ type: 'error', content: 'This session is bound to a different folder.' });
+          return;
+        }
+      }
+      if (!activeModel && session.model) {
+        activeModel = session.model;
       }
     }
   } catch (error: unknown) {
@@ -109,21 +134,44 @@ router.post('/api/folder/run', async (req, res) => {
   // .neurostack/ and resumable), but we stop writing to the dead socket and
   // auto-deny any approval nobody can answer.
   let clientConnected = true;
+  const runApprovalSettles = new Set<() => void>();
   res.on('close', () => {
     clientConnected = false;
+    // Immediately deny pending approvals for a dropped client so the folder lock isn't held for 5 minutes
+    for (const denyPending of [...runApprovalSettles]) {
+      denyPending();
+    }
+    runApprovalSettles.clear();
   });
   const emit = (event: FolderProgress): void => {
     if (clientConnected) res.write(`data: ${JSON.stringify(event)}\n\n`);
   };
   const permissionMode = mode === 'manual' ? PermissionMode.MANUAL : PermissionMode.AUTO;
-  const approvalBroker = createWebBroker(emit, userId, () => clientConnected);
-  let outcome: ChatResult;
+  const approvalBroker = createWebBroker(emit, userId, () => clientConnected, runApprovalSettles);
+  let outcome: ChatResult | null = null;
 
   try {
-    log.info('Folder run requested', { source: 'folderRoutes#run', folder, userId, mode: permissionMode, resume: !!resume });
+    log.info('Folder run requested', {
+      source: 'folderRoutes#run',
+      folder,
+      userId,
+      mode: permissionMode,
+      resume: !!resume,
+      model: activeModel,
+    });
     const result = resume
-      ? await resumeFolderAgent(folder, { permissionMode, approvalBroker, onProgress: emit })
-      : await runFolderAgent(folder, prompt, { permissionMode, approvalBroker, onProgress: emit });
+      ? await resumeFolderAgent(folder, {
+          permissionMode,
+          approvalBroker,
+          onProgress: emit,
+          preferredModel: activeModel,
+        })
+      : await runFolderAgent(folder, prompt, {
+          permissionMode,
+          approvalBroker,
+          onProgress: emit,
+          preferredModel: activeModel,
+        });
 
     emit({ type: 'result', message: result.content, data: { status: result.status, handoffCount: result.handoffCount } });
     outcome = {
@@ -136,11 +184,16 @@ router.post('/api/folder/run', async (req, res) => {
     emit({ type: 'error', message });
     outcome = { type: 'error', content: `Folder agent failed: ${message}` };
   } finally {
+    if (typeof sessionId === 'string' && outcome) {
+      await recordFolderRunExchange(sessionId, userId, folder, resume ? null : prompt, outcome).catch((persistErr) => {
+        log.error('Failed to persist folder run exchange', {
+          source: 'folderRoutes#run',
+          sessionId,
+          error: persistErr instanceof Error ? persistErr.message : String(persistErr),
+        });
+      });
+    }
     res.end();
-  }
-
-  if (typeof sessionId === 'string') {
-    await recordFolderRunExchange(sessionId, userId, folder, resume ? null : prompt, outcome);
   }
 });
 
@@ -167,6 +220,7 @@ function createWebBroker(
   emit: (event: FolderProgress) => void,
   userId: string,
   isClientConnected: () => boolean,
+  runApprovalSettles: Set<() => void>,
 ): ApprovalBroker {
   return (request: ApprovalRequest) =>
     new Promise<boolean>((resolve) => {
@@ -179,14 +233,17 @@ function createWebBroker(
       let settled = false;
       // Auto-deny if the user never responds, so a run can't hang forever.
       const timeout = setTimeout(() => settle(false), APPROVAL_TIMEOUT_MS);
+      const denyOnDisconnect = (): void => settle(false);
       const settle = (isApproved: boolean): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
+        runApprovalSettles.delete(denyOnDisconnect);
         pendingApprovals.delete(approvalId);
         resolve(isApproved);
       };
 
+      runApprovalSettles.add(denyOnDisconnect);
       pendingApprovals.set(approvalId, { userId, settle });
       emit({
         type: 'approval_request',

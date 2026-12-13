@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { spawn } from 'child_process';
 import { getWorkspaceSession } from '../services/workspaceContext.js';
 import { classifyCommand, needsApproval } from '../services/commandPolicy.js';
+import { getScrubbedEnv } from '../utils/envUtil.js';
 import { createChildLogger } from '../logger/index.js';
 
 const log = createChildLogger('shellTools');
@@ -30,7 +31,7 @@ interface ShellResult {
  *   command is not run and the agent is told approval is needed.
  */
 export const runCommandTool = tool(
-  async ({ command }) => {
+  async ({ command }, runnableConfig) => {
     const session = getWorkspaceSession();
     if (!session) {
       return 'run_command is only available in a folder-agent session. No active workspace.';
@@ -55,7 +56,8 @@ export const runCommandTool = tool(
       }
     }
 
-    const result = await runShell(command, session.rootDir);
+    const signal = runnableConfig?.signal;
+    const result = await runShell(command, session.rootDir, DEFAULT_TIMEOUT_MS, signal);
     log.info('Command finished', {
       source: 'shellTools#runCommandTool',
       command,
@@ -91,16 +93,51 @@ function killProcessTree(pid: number): void {
 }
 
 /** Executes a command (in its own process group on POSIX) so the whole tree is killed on timeout. */
-function runShell(command: string, cwd: string, timeoutMs: number = DEFAULT_TIMEOUT_MS): Promise<ShellResult> {
+function runShell(command: string, cwd: string, timeoutMs: number = DEFAULT_TIMEOUT_MS, signal?: AbortSignal): Promise<ShellResult> {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({ code: null, output: 'Command aborted', timedOut: false });
+      return;
+    }
+
     // detached on Windows would open a new console window; process groups are POSIX-only anyway
-    const child = spawn(command, { cwd, shell: true, detached: !IS_WINDOWS, windowsHide: true });
-    let output = '';
+    const child = spawn(command, {
+      cwd,
+      shell: true,
+      detached: !IS_WINDOWS,
+      windowsHide: true,
+      env: getScrubbedEnv(),
+    });
+    const HEAD_MAX_CHARS = 2_500;
+    const TAIL_MAX_CHARS = OUTPUT_MAX_CHARS - HEAD_MAX_CHARS;
+    let head = '';
+    let tail = '';
+    let buffer = '';
+    let totalChars = 0;
     let timedOut = false;
     let settled = false;
 
+    const onAbort = () => {
+      if (child.pid) killProcessTree(child.pid);
+      finish(null);
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
     const capture = (chunk: Buffer) => {
-      if (output.length < OUTPUT_MAX_CHARS) output += chunk.toString();
+      const text = chunk.toString();
+      totalChars += text.length;
+
+      if (buffer.length <= OUTPUT_MAX_CHARS) {
+        buffer += text;
+      }
+      if (head.length < HEAD_MAX_CHARS) {
+        const needed = HEAD_MAX_CHARS - head.length;
+        head += text.slice(0, needed);
+      }
+      tail = (tail + text).slice(-TAIL_MAX_CHARS);
     };
     child.stdout?.on('data', capture);
     child.stderr?.on('data', capture);
@@ -109,11 +146,19 @@ function runShell(command: string, cwd: string, timeoutMs: number = DEFAULT_TIME
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const trimmed =
-        output.length > OUTPUT_MAX_CHARS
-          ? `${output.slice(0, OUTPUT_MAX_CHARS)}
-…[truncated ${output.length - OUTPUT_MAX_CHARS} chars]`
-          : output;
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+
+      let trimmed: string;
+      if (totalChars > OUTPUT_MAX_CHARS) {
+        // Head-and-tail preservation: keep startup logs at top and failure/test summaries at bottom
+        const truncatedCount = totalChars - (head.length + tail.length);
+        trimmed = `${head}\n\n… [truncated ${truncatedCount} characters of intermediate logs] …\n\n${tail}`;
+      } else {
+        trimmed = buffer;
+      }
+
       resolve({ code, output: trimmed.trim(), timedOut });
     };
 

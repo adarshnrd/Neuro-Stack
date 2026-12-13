@@ -2,10 +2,14 @@ import express from 'express';
 import { changeSetService } from '../../services/changeSetService.js';
 import { findSessionById } from '../../database/sessionRepository.js';
 import { ChangeSet } from '../../types/reviewTypes.js';
+import { requireAdmin } from '../middleware/authMiddleware.js';
 import { createChildLogger } from '../../logger/index.js';
 
 const router = express.Router();
 const log = createChildLogger('reviewRoutes');
+
+// Review routes write to workspace / execute code — admins only.
+router.use('/api/review', requireAdmin);
 
 /**
  * Resolves a changeset only if it belongs to a session owned by the caller.

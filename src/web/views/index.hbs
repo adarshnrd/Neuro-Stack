@@ -81,6 +81,14 @@
             <span class="qa-icon">💡</span>
             <span>Suggest improvements</span>
           </button>
+          <button class="quick-action" data-prompt="@PLAN Create a structured implementation plan">
+            <span class="qa-icon">📋</span>
+            <span>Plan Mode</span>
+          </button>
+          <button class="quick-action" data-prompt="@GRILL Interview me to clarify requirements and edge cases">
+            <span class="qa-icon">🎯</span>
+            <span>Grill Mode</span>
+          </button>
         </div>
       </div>
 
@@ -90,6 +98,14 @@
       <!-- Input area -->
       <div class="chat-input-area">
         <div id="command-popup" class="command-popup"></div>
+
+        <!-- Automatic model switch notification banner -->
+        <div id="model-switch-banner" class="model-switch-banner hidden" style="display: none;">
+          <span class="msb-icon">🔀</span>
+          <span id="model-switch-text" class="msb-text"></span>
+          <button id="model-switch-close" class="msb-close" title="Dismiss">×</button>
+        </div>
+
         <!-- Active folder (folder-agent mode) — shown once a folder is picked -->
         <div id="folder-bar" class="folder-bar hidden">
           <span class="folder-bar-icon">📁</span>
@@ -103,14 +119,63 @@
           <button id="folder-resume-btn" class="folder-bar-btn" title="Resume an interrupted run in this folder">⟳ Resume</button>
           <button id="folder-clear-btn" class="folder-bar-btn" title="Leave folder mode and chat normally">✕</button>
         </div>
+
+        <!-- Compact Input Controls Toolbar -->
+        <div class="chat-input-toolbar">
+          <div class="toolbar-left">
+            <button id="folder-btn" class="toolbar-pill-btn hidden" title="Work in a local folder (folder agent)">
+              <span class="t-icon">📁</span>
+              <span class="t-label">Folder</span>
+            </button>
+            <div class="session-model-pill" title="Select AI model for this session">
+              <span class="model-pill-icon">⚡</span>
+              <select id="session-model-select" class="session-model-select" title="Active AI Model">
+                <option value="auto">Auto (Failover)</option>
+              </select>
+            </div>
+            <div id="failover-indicator" class="failover-indicator hidden" style="display: none;" title="Automatic model failover active">
+              <span class="pulse-dot"></span>
+              <span id="failover-label" class="failover-label">Switched</span>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <button type="button" class="toolbar-action-chip" data-command="@PLAN " title="Plan Mode (Architecture Blueprint)">
+              📋 Plan
+            </button>
+            <button type="button" class="toolbar-action-chip" data-command="@GRILL " title="Grill Mode (Clarifying Interview)">
+              🎯 Grill
+            </button>
+          </div>
+        </div>
+
         <div class="chat-input-wrapper">
-          <button id="folder-btn" class="folder-btn hidden" title="Work in a local folder (folder agent)">📁</button>
           <textarea id="chat-input" placeholder="Ask NeuroStack anything, or type @ for commands..." rows="1"></textarea>
-          <button id="send-btn" title="Send message (Enter)">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M22 2L11 13" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M22 2L15 22L11 13L2 9L22 2Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>
+          <div class="chat-input-actions">
+            <button id="voice-btn" class="voice-btn" title="Voice Input (Groq Whisper) — click to speak" aria-label="Voice input">
+              <span id="voice-icon-idle" class="voice-icon-idle">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                  <line x1="12" y1="19" x2="12" y2="23"/>
+                  <line x1="8" y1="23" x2="16" y2="23"/>
+                </svg>
+              </span>
+              <span id="voice-icon-recording" class="voice-icon-recording hidden" style="display: none;">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                  <rect x="4" y="4" width="16" height="16" rx="3" />
+                </svg>
+              </span>
+            </button>
+            <button id="send-btn" title="Send message (Enter)">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M22 2L11 13" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M22 2L15 22L11 13L2 9L22 2Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
         </div>
         <div class="input-footer">
+          <div id="voice-recording-status" class="voice-recording-status hidden" style="display: none;">
+            <span class="rec-pulse"></span>
+            <span id="voice-status-text" class="rec-text">🔴 Mic is ON — Speak now. Click mic button again to stop and transcribe.</span>
+          </div>
           <span class="input-hint">Press <kbd>Enter</kbd> to send · <kbd>Shift+Enter</kbd> for new line · <kbd>@</kbd> for commands</span>
         </div>
       </div>
@@ -151,6 +216,10 @@
       <div class="folder-modal-header">
         <h3 id="folder-modal-title">Choose a project folder</h3>
         <button id="folder-modal-close" class="icon-btn" title="Close">×</button>
+      </div>
+      <div class="folder-modal-drives-row" id="folder-modal-drives-row">
+        <span class="folder-drives-label">Drives:</span>
+        <div class="folder-modal-drives" id="folder-modal-drives"></div>
       </div>
       <div class="folder-modal-path">
         <button id="folder-parent-btn" class="folder-bar-btn" title="Up one level">⬆</button>

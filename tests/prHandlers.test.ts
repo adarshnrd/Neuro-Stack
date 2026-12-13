@@ -25,9 +25,14 @@ vi.mock('../src/database/userRepository.js', () => ({
   })),
 }));
 
+vi.mock('../src/llm/llmService.js', () => ({
+  invokeForRole: vi.fn(async () => '## Review Output\nVerdict: Ship.'),
+}));
+
 import { CreatePrHandler } from '../src/commands/handlers/createPrHandler.js';
 import { PrApproveHandler } from '../src/commands/handlers/prApproveHandler.js';
 import { MergePrHandler } from '../src/commands/handlers/mergePrHandler.js';
+import { PrReviewHandler } from '../src/commands/handlers/prReviewHandler.js';
 import { GitService } from '../src/services/gitService.js';
 import { GitHubService } from '../src/services/githubService.js';
 import { ReviewEvent, MergeMethod } from '../src/enums/gitEnum.js';
@@ -130,5 +135,35 @@ describe('MergePrHandler', () => {
     const result = await new MergePrHandler(github).execute({ prNumber: 9 }, SID);
     expect(result.success).toBe(false);
     expect(result.message).toMatch(/already merged/i);
+  });
+});
+
+describe('PrReviewHandler', () => {
+  it('rejects missing PR number', async () => {
+    const handler = new PrReviewHandler();
+    const result = await handler.execute({}, SID);
+    expect(result.success).toBe(false);
+    expect(result.message).toContain('PR_REVIEW');
+  });
+
+  it('handles empty diff gracefully', async () => {
+    const github = {
+      getPullRequestDiff: vi.fn(async () => '   '),
+    } as unknown as GitHubService;
+    const handler = new PrReviewHandler(github);
+    const result = await handler.execute({ prNumber: 42 }, SID);
+    expect(result.success).toBe(true);
+    expect(result.message).toContain('no diff to review');
+  });
+
+  it('fetches diff and invokes REVIEWER role with scoped template', async () => {
+    const github = {
+      getPullRequestDiff: vi.fn(async () => 'diff --git a/src/auth.ts b/src/auth.ts\n+const x = 1;'),
+    } as unknown as GitHubService;
+    const handler = new PrReviewHandler(github);
+    const result = await handler.execute({ prNumber: 42 }, SID);
+    expect(result.success).toBe(true);
+    expect(result.message).toContain('Review of PR #42');
+    expect(result.message).toContain('Verdict: Ship.');
   });
 });

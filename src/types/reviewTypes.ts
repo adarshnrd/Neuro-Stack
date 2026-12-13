@@ -31,6 +31,7 @@ export interface ChangeSet {
   files: FileChange[];
   comments: ReviewComment[];
   feedback?: string;
+  allowedWriteScope?: string[];
   createdAt: string;
   updatedAt: string;
 }

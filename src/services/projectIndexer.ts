@@ -5,7 +5,7 @@ import { createChildLogger } from '../logger/index.js';
 
 const log = createChildLogger('projectIndexer');
 
-const IGNORED_DIRS = new Set(['node_modules', '.git', '.neurostack', 'dist', 'build', '.next', 'coverage', 'vendor', '__pycache__', '.venv', 'venv', 'target']);
+export const IGNORED_DIRS = new Set(['node_modules', '.git', '.neurostack', 'dist', 'build', '.next', 'coverage', 'vendor', '__pycache__', '.venv', 'venv', 'target']);
 const MAX_ENTRIES = 250;
 const MAX_DEPTH = 4;
 const TREE_CHAR_BUDGET = 4_000;

@@ -7,6 +7,7 @@ const log = createChildLogger('nvidiaProvider');
 const NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1';
 
 export interface NvidiaProviderOptions {
+  model?: string;
   temperature?: number;
   maxTokens?: number;
   /** Enables the model's reasoning ("thinking") mode — slower but deeper. */
@@ -19,14 +20,15 @@ export interface NvidiaProviderOptions {
  * where depth matters more than latency.
  */
 export function createNvidiaProvider(creds: ProviderCredentials, options: NvidiaProviderOptions = {}): ChatOpenAI {
+  const modelName = options.model || creds.model;
   log.debug('Instantiating NVIDIA ChatOpenAI', {
     source: 'nvidiaProvider#createNvidiaProvider',
-    model: creds.model,
+    model: modelName,
     enableThinking: options.enableThinking ?? false,
   });
 
   return new ChatOpenAI({
-    model: creds.model,
+    model: modelName,
     apiKey: creds.apiKey,
     temperature: options.temperature ?? 0.6,
     maxTokens: options.maxTokens ?? 8192,

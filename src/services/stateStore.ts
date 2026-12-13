@@ -44,7 +44,11 @@ export class StateStore {
    * Initializes a fresh run: creates the directory, writes spec + plan, sets
    * state to RUNNING, and returns the new run state.
    */
-  async init(requirement: string, criteria: { text: string; done: boolean }[]): Promise<RunState> {
+  async init(
+    requirement: string,
+    criteria: { text: string; done: boolean }[],
+    allowedWriteScope?: string[],
+  ): Promise<RunState> {
     await fs.mkdir(this.snapshotsDir, { recursive: true });
 
     const now = new Date().toISOString();
@@ -57,11 +61,12 @@ export class StateStore {
     };
 
     await this.writeSpec(requirement);
-    await this.writePlan({ requirement, criteria });
+    await this.writePlan({ requirement, criteria, allowedWriteScope });
     await this.writeState(state);
     await this.ensureFile('context-summary.md', '# Context Summary\n\n(none yet)\n');
     await this.ensureFile('decisions.md', '# Decisions\n\n');
     await this.ensureFile('open-issues.md', '# Open Issues\n\n');
+    await this.ensureFile('failures.md', '# Session Failures (Do Not Repeat)\n\n');
 
     log.info('State store initialized', { source: 'stateStore#init', dir: this.dir, runId: state.runId });
     return state;
@@ -141,6 +146,20 @@ export class StateStore {
     await fs.appendFile(this.file('open-issues.md'), `\n- ${text}\n`, 'utf-8');
   }
 
+  async appendSessionFailure(text: string): Promise<void> {
+    await fs.appendFile(this.file('failures.md'), `\n- ${text}\n`, 'utf-8');
+  }
+
+  async readSessionFailures(): Promise<string[]> {
+    if (!(await fileExists(this.file('failures.md')))) return [];
+    const raw = await fs.readFile(this.file('failures.md'), 'utf-8');
+    return raw
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('- '))
+      .map((l) => l.slice(2).trim());
+  }
+
   async writeSpec(requirement: string): Promise<void> {
     await this.writeTextAtomic('spec.md', `# Task Spec\n\n${requirement}\n`);
   }
@@ -164,6 +183,8 @@ export class StateStore {
     try {
       if (!(await fileExists(absPath))) return;
       const dest = resolveInsideRoot(path.join(this.snapshotsDir, runId), relPath);
+      // Snapshot only the first version (true original) for this run
+      if (await fileExists(dest)) return;
       await fs.mkdir(path.dirname(dest), { recursive: true });
       await fs.copyFile(absPath, dest);
     } catch (error: unknown) {
@@ -173,6 +194,31 @@ export class StateStore {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  /**
+   * Restores snapshotted files for a run back to the workspace root.
+   */
+  async restoreSnapshots(runId: string): Promise<void> {
+    const runSnapshotDir = path.join(this.snapshotsDir, runId);
+    if (!(await fileExists(runSnapshotDir))) return;
+
+    const walk = async (dir: string, base: string): Promise<void> => {
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        const rel = path.join(base, entry.name);
+        if (entry.isDirectory()) {
+          await walk(full, rel);
+        } else if (entry.isFile()) {
+          const dest = resolveInsideRoot(this.rootDir, rel);
+          await fs.mkdir(path.dirname(dest), { recursive: true });
+          await fs.copyFile(full, dest);
+        }
+      }
+    };
+
+    await walk(runSnapshotDir, '');
   }
 
   // ── Onboarding packet (resume) ──
@@ -187,6 +233,8 @@ export class StateStore {
       openIssues: await this.readText('open-issues.md'),
       decisions: await this.readText('decisions.md'),
       priorIterations: state?.iterations ?? 0,
+      sessionFailures: await this.readSessionFailures(),
+      allowedWriteScope: plan?.allowedWriteScope,
     };
   }
 
@@ -204,7 +252,7 @@ export class StateStore {
       await fs.writeFile(this.file('.lock'), lockBody, { flag: 'wx' });
       return;
     } catch (error: unknown) {
-      const alreadyLocked = typeof error === 'object' && error !== null && 'code' in error && error.code === 'EEXIST';
+      const alreadyLocked = error instanceof Error && 'code' in error && (error as NodeJS.ErrnoException).code === 'EEXIST';
       if (!alreadyLocked) throw error;
     }
 

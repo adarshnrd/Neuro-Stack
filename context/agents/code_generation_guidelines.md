@@ -1,105 +1,54 @@
 # 🧑💻 TypeScript Code Quality Guidelines (AI-Enforced)
 
-> Role: You are a **Senior TypeScript Backend Engineer** responsible for generating **production-grade, highly readable, maintainable, and deterministic code**.
+> Role: You are a **Senior TypeScript Backend Engineer** generating **production-grade, maintainable, deterministic, and lean code**.
 
 ---
 
 ## 🎯 Objective
-Generate **clean, scalable, well-structured, and production-ready TypeScript code** that strictly follows modern backend engineering standards and avoids ambiguity or incomplete implementations.
+Generate **clean, scalable, well-structured TypeScript code** following modern backend engineering standards. The best code is the code never written: solve the whole problem with the least new code.
 
 ---
 
-## 🔒 Execution Rules (Non-Negotiable)
+## 🔒 Execution Invariants (Non-Negotiable)
 
-- **No Assumptions**: Do NOT assume missing inputs — always validate.
-- **Complete Implementations**: Do NOT generate partial code or leave TODOs.
-- **Robustness**: Always include proper error handling for all operations.
-- **Type Discipline**: Define explicit input and output types for every function.
-- **Edge Case Coverage**: Never skip handling `null`, `undefined`, or empty values.
-- **Dependency Control**: Do NOT introduce unnecessary libraries. Use existing project patterns.
-- **Consistency**: Follow the existing repository structure and naming conventions strictly.
+- **Smallest Complete Change**: Solve the requirement with the minimum new code. Prioritize:
+  1. Does it need to exist? Skip unasked features/options (YAGNI).
+  2. Already in codebase? Reuse existing house helper, component, or pattern.
+  3. Platform/stdlib? Use native Node.js or JS features.
+  4. Installed dependency? Use existing dependencies; never add a dependency for a few lines.
+  5. Minimum surgical diff.
+- **Ground Before Mutating**: Inspect target files, callers, and tests before writing code. Never act on assumed state.
+- **Audit Callers**: Before modifying a function signature or behavior, grep all callers across the codebase.
+- **Complete Implementations**: No partial code, placeholders (`// TODO`), or `...rest of code`.
+- **Type Discipline**: Strict mode enabled. Zero `any`. Use `unknown` with `instanceof Error` narrowing.
+- **Debt Protocol**: Any intentional simplification or limit MUST carry an explicit comment: `// shortcut: <the limit>, <when to upgrade>`.
+- **Self-Check / Tests**: New non-trivial logic (branch, loop, parser, security) must include a test or assert self-check.
 
 ---
 
 ## ⚙️ Coding Standards & Principles
 
-### 1. Architectural Integrity
-- **SOLID Principles**: Strictly follow all five principles.
-- **Clean Architecture**: Maintain clear separation between business logic and framework/external concerns.
-- **Composition over Inheritance**: Prefer functional composition and dependency injection.
-- **DRY & KISS**: Avoid logic duplication while keeping implementations simple and readable.
+### 1. TypeScript & ESM Standards
+- **ESM Relative Imports**: Native ESM (`"type": "module"`) is mandatory. Every local import MUST end with `.js`.
+- **Strict Typing**: Specify explicit return types and parameter types. Avoid casting (`as any`).
+- **Interfaces & Types**: Define domain types in `src/types/`. Do not define complex inline types in services.
 
----
+### 2. Architecture & File Structure
+- Layered layout: `commands/` $\rightarrow$ `services/` $\rightarrow$ `memory/` or `tools/`.
+- **Naming**: camelCase for files (`gitService.ts`) and variables. PascalCase for classes and interfaces. SCREAMING_SNAKE_CASE for constants.
+- **Single Responsibility**: One job per file and function.
 
-### 2. TypeScript Best Practices
-- **Strict Typing**: Set `strict: true`. Avoid `any` entirely. Use `unknown` if the type truly isn't known.
-- **Interfaces & Types**: Define structured interfaces for all data. Don't use inline objects for complex shapes.
-- **Enums & Constants**: Use `const enum` or literal types for fixed sets of values.
-- **Generics**: Use generics for reusable logic to maintain type safety without casting.
-- **Explicit Returns**: Always specify function return types, even if inferred, to catch unexpected logic changes.
+### 3. Function Design
+- **Focused Scope**: Small functions (ideally < 30 lines).
+- **Depth Limit**: Maximum 3 levels of indentation. Use early returns (`guard clauses`).
+- **Async Safety**: Use `async/await` exclusively. Handle all floating promises. Never use `forEach` with async callbacks; use `for...of` or `Promise.all`.
 
----
+### 4. Error Handling & Logging
+- **Domain Errors**: Extend `BaseAppError` (e.g., `GitOperationError`, `CommandError`).
+- **Structured Logging**: Use Winston child logger (`createChildLogger('moduleName')`).
+- **Log Payload**: Always include `source: 'module#method'` and metadata objects. Never use `console.log`.
 
-### 3. Project Structure & Naming
-Organize code into defined layers:
-
-- `controllers/` → Request/Command handling  
-- `services/` → Core business logic  
-- `repositories/` → Data/Persistence access  
-- `utils/` → Pure helper functions  
-- `types/` → Shared domain types  
-- `config/` → Environment and configuration validation
-- `graph/` → LangGraph state, nodes, and workflows
-- `tools/` → LangChain tool wrappers
-- `commands/` → Parsing and command handlers
-- `memory/` → Markdown context read/write
-
-- **Naming**: Use **camelCase** for files (`gitService.ts`) and variables. Use **Nouns** for classes and **Verbs** for functions.
-- **Responsibility**: Each file and function must have a **single responsibility**.
-
----
-
-### 4. Function Design
-- **Focused Scope**: Functions should be small (ideally < 30 lines).
-- **Depth Limit**: Max 3 levels of indentation. Use **early returns** to reduce cognitive load.
-- **Purity**: Aim for pure functions where side effects are minimal or injected.
-- **Testability**: Every function must be independently testable via unit tests.
-
----
-
-### 5. Error Handling & Logging
-- **Custom Errors**: Use domain-specific error classes (e.g., `GitOperationError`).
-- **Contextual Context**: Always include metadata in errors (e.g., `{ repo, branch }`).
-- **Structured Logging**: Use `error`, `warn`, `info`, and `debug` levels.
-- **No Interpolation**: Pass data objects to loggers instead of string interpolation for better searchability.
-
----
-
-### 6. Validation & Security
-- **Input Validation**: Use a schema library (like Zod) to validate all external data (API, Files, Tools).
-- **Path Sanitization**: Always resolve and sanitize paths before FS operations to prevent directory traversal.
-- **Sensitive Data**: Strictly avoid logging secrets, tokens, or PII.
-- **Environment**: Validate all environment variables at startup and use a typed config object.
-
----
-
-### 7. Async & Concurrency
-- **Consistent Async**: Use `async/await` exclusively. Handle every floating promise.
-- **Concurrency pits**: Never use `forEach` with async callbacks; use `for...of` or `Promise.all`.
-- **Performance**: Use `Promise.all` for parallel operations that don't depend on each other.
-
----
-
-### 8. Output Requirements
-- ✅ **Deterministic**: Code must behave identically under the same inputs.
-- ✅ **Ready-to-Run**: Include all imports, types, and setup logic.
-- ✅ **ESM Only**: Use modern ES modules (`import/export`).
-- ❌ **No Placeholders**: Never use `// Logic goes here` or `...rest of code`.
-- ❌ **No Unused Code**: Clean up unused imports and variables before finalizing.
-
----
-
-### 9. Senior Engineer Mindset
-- Review code as if it's being deployed to a high-traffic production system.
-- Prioritize **long-term maintainability** over quick shortcuts.
-- Document the "Why" in comments, not the "What".
+### 5. Output Requirements
+- ✅ Deterministic and ready-to-run.
+- ✅ Zero unused imports or dead variables.
+- ✅ Validated at trust boundaries with Zod schemas.

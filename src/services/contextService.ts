@@ -16,12 +16,13 @@ export class ContextService {
   public async loadForCommand(command: CommandName, sessionId: string): Promise<AssembledContext> {
     log.info('Loading context for command', { source: 'contextService#loadForCommand', command, sessionId });
     
-    const systemRules = await this.loader.loadRules();
+    const systemRules = await this.loader.loadRules(command);
     const commandTemplate = command ? await this.loader.loadCommandTemplate(command) : '';
     const learnedPatterns = await this.loader.loadLearnedPatterns();
 
     log.debug('Context components loaded', { 
       source: 'contextService#loadForCommand',
+      command,
       rulesLength: systemRules.length,
       commandTemplateLength: commandTemplate.length,
       learnedLength: learnedPatterns.length

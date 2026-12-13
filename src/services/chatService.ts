@@ -1,5 +1,5 @@
 import { AIMessage, BaseMessage, HumanMessage, SystemMessage } from '@langchain/core/messages';
-import { invokeLLM } from '../llm/llmService.js';
+import { invokeLLMWithDetails } from '../llm/llmService.js';
 import { createChildLogger, withQueryId } from '../logger/index.js';
 import { parseUserInput } from '../commands/parser.js';
 import { commandRegistry } from '../commands/registry.js';
@@ -19,7 +19,8 @@ const log = createChildLogger('chatService');
 export async function handleChatMessage(
   message: string,
   sessionId: string,
-  queryId?: string
+  queryId?: string,
+  options?: { model?: string },
 ): Promise<ChatResult> {
   const traceLog = queryId ? withQueryId(log, queryId) : log;
   const startTime = Date.now();
@@ -47,7 +48,10 @@ export async function handleChatMessage(
           source: 'chatService#handleChatMessage',
           sessionId
         });
-        const result = await handler.execute(parsed.args, sessionId);
+        const result = await handler.execute(parsed.args, sessionId, {
+          model: options?.model,
+          queryId,
+        });
 
         traceLog.info('Command execution complete', {
           source: 'chatService#handleChatMessage',
@@ -58,12 +62,25 @@ export async function handleChatMessage(
         // Successful command results with rich AI content are rendered as 'ai'
         // so the frontend applies streaming Markdown. Failures use 'system'.
         const responseType = result.success ? 'ai' : 'system';
-        const typedData = result.data as Record<string, unknown> | undefined;
+        let changeSetId: string | undefined;
+        let changesSummary: ChatResult['changesSummary'];
+
+        if (typeof result.data === 'object' && result.data !== null) {
+          const dataRecord = result.data as Record<string, unknown>;
+          if (typeof dataRecord.changeSetId === 'string') {
+            changeSetId = dataRecord.changeSetId;
+          }
+          if (typeof dataRecord.changesSummary === 'object' && dataRecord.changesSummary !== null) {
+            changesSummary = dataRecord.changesSummary as ChatResult['changesSummary'];
+          }
+        }
+
         return {
           type: responseType,
           content: result.message,
-          changeSetId: typedData?.changeSetId as string | undefined,
-          changesSummary: typedData?.changesSummary as ChatResult['changesSummary'],
+          changeSetId,
+          changesSummary,
+          modelSwitch: result.modelSwitch,
         };
       }
 
@@ -103,11 +120,12 @@ export async function handleChatMessage(
     messages.push(new HumanMessage(message));
 
     const llmStartTime = Date.now();
-    const content = await invokeLLM(messages, queryId);
+    const { content, modelSwitch } = await invokeLLMWithDetails(messages, queryId, options?.model);
 
     traceLog.debug('LLM response received', {
       source: 'chatService#handleChatMessage',
       llmDurationMs: Date.now() - llmStartTime,
+      modelSwitch: modelSwitch ? modelSwitch.switched : false,
     });
 
     traceLog.info('Chat execution complete', {
@@ -116,7 +134,7 @@ export async function handleChatMessage(
       totalDurationMs: Date.now() - startTime
     });
 
-    return { type: 'ai', content };
+    return { type: 'ai', content, modelSwitch };
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
     const stack = error instanceof Error ? error.stack : undefined;

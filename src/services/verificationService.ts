@@ -7,6 +7,7 @@ import { config } from '../config/index.js';
 import { changeSetService } from './changeSetService.js';
 import { FileChangeStatus } from '../enums/reviewEnum.js';
 import { fileExists, resolveInsideRoot } from '../utils/fileUtil.js';
+import { getScrubbedEnv } from '../utils/envUtil.js';
 import { createChildLogger } from '../logger/index.js';
 
 const execFileAsync = promisify(execFile);
@@ -23,7 +24,7 @@ const OUTPUT_MAX_CHARS = 6_000;
  */
 const ALLOWED_CHECKS: Record<string, { cmd: string; args: string[]; requires: string }> = {
   typecheck: { cmd: 'npx', args: ['tsc', '--noEmit'], requires: 'tsconfig.json' },
-  test: { cmd: 'npm', args: ['test', '--silent'], requires: 'package.json' },
+  test: { cmd: 'npm', args: ['test'], requires: 'package.json' },
   lint: { cmd: 'npm', args: ['run', 'lint'], requires: 'package.json' },
 };
 
@@ -78,7 +79,8 @@ export async function runChecks(changeSetId: string, checks: string[] = []): Pro
     for (const name of applicable) {
       const { cmd, args } = ALLOWED_CHECKS[name];
       const result = await runOne(name, cmd, args, sandbox);
-      ran.push(name);
+      // A check that could not start proves nothing: it fails the run and is not listed as ran
+      if (result.ran) ran.push(name);
       segments.push(result.output);
       allPassed &&= result.passed;
     }
@@ -96,15 +98,45 @@ async function runOne(
   cmd: string,
   args: string[],
   cwd: string,
-): Promise<{ passed: boolean; output: string }> {
+): Promise<{ ran: boolean; passed: boolean; output: string }> {
   try {
-    const { stdout, stderr } = await execFileAsync(cmd, args, { cwd, timeout: CHECK_TIMEOUT_MS });
-    return { passed: true, output: `$ ${name}: PASS\n${truncate(stdout + stderr)}` };
+    const { stdout, stderr } = await execFileAsync(cmd, args, {
+      cwd,
+      timeout: CHECK_TIMEOUT_MS,
+      env: getScrubbedEnv(),
+      shell: process.platform === 'win32',
+    });
+    return { ran: true, passed: true, output: `$ ${name}: PASS\n${truncate(stdout + stderr)}` };
   } catch (error: unknown) {
-    const e = error as { stdout?: string; stderr?: string; message?: string; killed?: boolean };
-    const detail = e.killed ? 'timed out' : truncate(`${e.stdout ?? ''}${e.stderr ?? ''}` || e.message || 'failed');
+    const e = error as { code?: string | number; stdout?: string; stderr?: string; message?: string; killed?: boolean };
+    const isSpawnError = typeof e.code === 'string' && (e.code === 'ENOENT' || e.code === 'EINVAL' || e.code === 'EACCES');
+    if (isSpawnError) {
+      log.warn('Check could not run', { source: 'verificationService#runOne', name, error: e.message });
+      return { ran: false, passed: false, output: `$ ${name}: NOT RUN — check could not start (${e.code})` };
+    }
+    const combinedOutput = `${e.stdout ?? ''}${e.stderr ?? ''}` || e.message || '';
+    let isMissingScript = /missing script/i.test(combinedOutput);
+    if (!isMissingScript && cmd === 'npm') {
+      const pkgPath = path.join(cwd, 'package.json');
+      if (await fileExists(pkgPath)) {
+        try {
+          const pkg = JSON.parse(await fs.readFile(pkgPath, 'utf-8'));
+          const scriptName = name === 'test' ? 'test' : args[args.indexOf('run') + 1] || name;
+          if (!pkg.scripts || !pkg.scripts[scriptName]) {
+            isMissingScript = true;
+          }
+        } catch {
+          /* best effort */
+        }
+      }
+    }
+    if (isMissingScript) {
+      log.info('Check skipped (missing script)', { source: 'verificationService#runOne', name });
+      return { ran: false, passed: true, output: `$ ${name}: skipped (missing script in package.json)` };
+    }
+    const detail = e.killed ? 'timed out' : truncate(combinedOutput || 'failed');
     log.debug('Check failed', { source: 'verificationService#runOne', name });
-    return { passed: false, output: `$ ${name}: FAIL\n${detail}` };
+    return { ran: true, passed: false, output: `$ ${name}: FAIL\n${detail}` };
   }
 }
 
@@ -120,7 +152,11 @@ async function syntaxCheck(
   const failures: string[] = [];
   for (const rel of jsFiles) {
     try {
-      await execFileAsync('node', ['--check', rel], { cwd: sandbox, timeout: 10_000 });
+      await execFileAsync('node', ['--check', rel], {
+        cwd: sandbox,
+        timeout: 10_000,
+        env: getScrubbedEnv(),
+      });
     } catch (error: unknown) {
       const e = error as { stderr?: string; message?: string };
       failures.push(`${rel}: ${truncate(e.stderr ?? e.message ?? 'syntax error', 500)}`);
@@ -147,7 +183,8 @@ async function materializeSandbox(changeSetId: string): Promise<string> {
     });
     const nodeModules = path.join(workspace, 'node_modules');
     if (await fileExists(nodeModules)) {
-      await fs.symlink(nodeModules, path.join(sandbox, 'node_modules'), 'dir').catch(() => { /* optional */ });
+      const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
+      await fs.symlink(nodeModules, path.join(sandbox, 'node_modules'), symlinkType).catch(() => { /* optional */ });
     }
   }
 

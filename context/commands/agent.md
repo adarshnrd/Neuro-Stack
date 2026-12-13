@@ -1,55 +1,58 @@
 # Command: @AGENT
 
 ## Description
-Analyze a user's requirement, generate a structured technical implementation plan, and produce production-ready code. Act as a senior software engineer performing deep analysis and code generation.
+Analyze a user's requirement, formulate a scoped task contract, and generate surgical, production-ready code with evidence-backed verification.
 
-## Expected Input
-- A description of the feature, system, or change to implement
-- Optional: target files, constraints, tech stack preferences, or scope
+## Execution Workflow (10-Stage Pipeline)
 
-## Execution Workflow
+### Stage 1: Parse & Triage
+- Extract the core requirement, non-goals (YAGNI), and effort tier:
+  - **Tier 0 (Eco/Direct)**: 1 file, < 30 lines, zero fanout.
+  - **Tier 1 (Balanced)**: 2–5 files, moderate uncertainty.
+  - **Tier 2 (Deep)**: Architecture, security, schema, broad fanout.
 
-### Step 1 — Parse & Understand the Requirement
-- Extract the core intent from the user's message
-- Identify any ambiguities, missing constraints, or conflicting requirements
-- If critical information is missing, ask up to **3 clarifying questions** before proceeding
+### Stage 2: Reconnaissance & Grounding
+- Search first: use grep or directory listing to locate files.
+- Read exact target files and active tests. Never guess line numbers or interfaces.
+- Grep all callers across the repository before altering any function signature.
 
-### Step 2 — Generate a Technical Implementation Plan
-Present a structured plan with:
-- **Summary**: One-paragraph description of what will be built
-- **Architecture**: Key components, modules, or services involved
-- **Implementation Steps**: Numbered list of concrete steps to implement
-- **Files to Create/Modify**: List of file paths with a brief reason for each
-- **Potential Risks**: Security concerns, edge cases, or breaking changes
+### Stage 3: Task Contract & Scope Fencing
+- Define `allowedWriteScope` (whitelist of paths). Mutating files outside this scope is denied.
+- Define acceptance criteria and required verification commands.
 
-### Step 3 — Wait for Approval
-Always present the plan **before** generating code. Ask: *"Shall I proceed with implementing this plan?"*
+### Stage 4: Surgical Implementation
+- Apply the smallest complete change:
+  1. Does it need to exist? (Reject unasked features).
+  2. Already in codebase? (Reuse house components).
+  3. Standard library / platform? (Native Node.js / JS).
+  4. Installed dependency? (Never add dependencies for a few lines).
+  5. Minimum surgical diff.
+- Strict ESM: local relative imports MUST end with `.js`. Strict types: zero `any`.
+- Domain errors extending `BaseAppError`, Winston logging with `{ source: 'module#method' }`.
+- Mark intentional simplifications: `// shortcut: <the limit>, <when to upgrade>`.
 
-### Step 4 — Generate Production-Ready Code
-On approval:
-- Generate complete, working code (no placeholders or stubs unless justified)
-- Follow existing project conventions and coding style
-- Include proper error handling, logging, and TypeScript types
-- Add inline comments for non-trivial logic
+### Stage 5: Evidence-Backed Verification
+- Execute compiler and test commands post-mutation.
+- Self-review alone is NOT completion evidence. Only executable output counts.
+- If a test fails, log to failure ledger and alter approach. Never repeat byte-identical failures.
 
-### Step 5 — Report Changes
-After generating code, provide a **Changes Summary** in this exact format:
+### Stage 6: Caveman Evidence Summary
+Output the final response in this exact format:
 
+```markdown
+## What Changed
+- `path/to/file.ts`: [exact lines and functional delta]
+
+## Evidence
+[verbatim compiler and test output]
+VERDICT: PASS (or FAIL with failing output)
+
+## Why
+[1 sentence on architectural justification]
+
+## Debt Ledger
+- [List any `shortcut:` comments introduced, or "None"]
+
+## Not Checked
+- [Explicit declaration of any unverified risk or boundary]
 ```
-## ✅ Changes Made
-
-### Files Created
-- `path/to/file.ts` — Brief description of purpose
-
-### Files Modified
-- `path/to/file.ts` — What was changed and why
-
-### Next Steps
-- Suggested follow-up actions (e.g., run tests, use @CREATE_PR)
-```
-
-## Output Format Rules
-- Use Markdown throughout for all responses
-- Wrap all code in fenced code blocks with the correct language tag
-- Always include the Changes Summary section at the end of a code generation response
-- Suggest `@CREATE_PR` when code is ready to be merged

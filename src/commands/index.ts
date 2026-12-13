@@ -4,6 +4,8 @@ export * from './registry.js';
 
 // Exporting handlers
 export * from './handlers/agentHandler.js';
+export * from './handlers/planHandler.js';
+export * from './handlers/grillHandler.js';
 export * from './handlers/createPrHandler.js';
 export * from './handlers/prReviewHandler.js';
 export * from './handlers/prApproveHandler.js';

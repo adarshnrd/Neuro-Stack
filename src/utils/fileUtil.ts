@@ -21,6 +21,32 @@ export function resolveInsideRoot(rootDir: string, relativePath: string): string
   return resolved;
 }
 
+/**
+ * Checks whether a relative path falls within an allowed scope whitelist.
+ * Supports exact paths and wildcard/directory patterns (e.g., 'src/auth/*', 'src/services/').
+ * If allowedScope is empty or undefined, all workspace paths are allowed.
+ */
+export function isPathInScope(relativePath: string, allowedScope?: string[]): boolean {
+  if (!allowedScope || allowedScope.length === 0) return true;
+  const normalizedTarget = path.posix.normalize(relativePath.replace(/\\/g, '/')).replace(/^\.\//, '');
+  if (!normalizedTarget || normalizedTarget.startsWith('/') || normalizedTarget === '..' || normalizedTarget.startsWith('../')) {
+    return false;
+  }
+
+  return allowedScope.some((pattern) => {
+    const normalizedPattern = path.posix.normalize(pattern.replace(/\\/g, '/')).replace(/^\.\//, '');
+    if (normalizedPattern === normalizedTarget) return true;
+    if (normalizedPattern.endsWith('/*')) {
+      const prefix = normalizedPattern.slice(0, -2);
+      return normalizedTarget.startsWith(prefix ? `${prefix}/` : '');
+    }
+    if (normalizedPattern.endsWith('/')) {
+      return normalizedTarget.startsWith(normalizedPattern);
+    }
+    return false;
+  });
+}
+
 export async function fileExists(filePath: string): Promise<boolean> {
   try {
     await fs.access(filePath);
@@ -61,7 +87,7 @@ export async function writeFileTransactional(filePath: string, content: string):
   try {
     await fs.writeFile(tempPath, content, 'utf-8');
     await fs.rename(tempPath, filePath);
-  } catch (error) {
+  } catch (error: unknown) {
     await fs.rm(tempPath, { force: true }).catch(() => { /* best effort */ });
     throw error;
   }

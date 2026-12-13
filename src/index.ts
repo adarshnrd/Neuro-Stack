@@ -9,6 +9,8 @@ import router from './web/routes/index.js';
 import {
   commandRegistry,
   AgentHandler,
+  PlanHandler,
+  GrillHandler,
   CreatePrHandler,
   PrReviewHandler,
   PrApproveHandler,
@@ -47,6 +49,8 @@ async function bootstrap() {
   // Register command handlers
   log.debug('Registering command handlers', { source: 'index#bootstrap' });
   commandRegistry.register(new AgentHandler());
+  commandRegistry.register(new PlanHandler());
+  commandRegistry.register(new GrillHandler());
   commandRegistry.register(new CreatePrHandler());
   commandRegistry.register(new PrReviewHandler());
   commandRegistry.register(new PrApproveHandler());
@@ -65,6 +69,8 @@ async function bootstrap() {
   log.debug('Mounting middleware', { source: 'index#bootstrap' });
   app.use(securityHeaders);
   app.use(express.static(path.join(__dirname, '..', 'public'), { maxAge: config.server.isProduction ? '1h' : 0 }));
+  // Allow larger base64 audio payloads on the Whisper transcription route while keeping a tight 256kb limit elsewhere
+  app.use('/api/voice/transcribe', express.json({ limit: '10mb' }));
   app.use(express.json({ limit: '256kb' }));
 
   // Auth middleware — gates all routes except public paths
@@ -83,18 +89,21 @@ async function bootstrap() {
   });
 
   // Central error handler — last resort so no error leaks a stack to clients
-  app.use((err: Error, req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: Error & { status?: number; type?: string }, req: Request, res: Response, _next: NextFunction) => {
+    const status = typeof err.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
     log.error('Unhandled request error', {
       source: 'index#errorHandler',
       path: req.path,
+      status,
       error: err.message,
       stack: err.stack,
     });
     if (res.headersSent) return;
     if (req.path.startsWith('/api/')) {
-      res.status(500).json({ type: 'error', content: 'Internal server error.' });
+      const msg = status === 413 ? 'Request payload is too large.' : 'Internal server error.';
+      res.status(status).json({ type: 'error', content: msg });
     } else {
-      res.status(500).send('Internal server error.');
+      res.status(status).send(status === 413 ? 'Request payload is too large.' : 'Internal server error.');
     }
   });
 

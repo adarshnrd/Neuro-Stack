@@ -10,6 +10,7 @@ import {
   TaskSpec,
 } from '../types/agentTaskTypes.js';
 import { createChildLogger } from '../logger/index.js';
+import { AgentLoopError } from '../errors/agentLoopError.js';
 
 const log = createChildLogger('agentLoopService');
 
@@ -98,7 +99,7 @@ export async function* resumeRun(
 ): AsyncGenerator<LoopProgressEvent, LoopRunResult> {
   const run = pendingRuns.get(threadId);
   if (!run || run.userId !== userId) {
-    throw new Error(`No pending run for thread ${threadId}`);
+    throw new AgentLoopError(`No pending run for thread ${threadId}`, { threadId, userId });
   }
   log.info('Resuming agent loop run', { source: 'agentLoopService#resumeRun', threadId, approved });
   return yield* drive(threadId, new Command({ resume: approved }), run.spec, run.changeSetId);

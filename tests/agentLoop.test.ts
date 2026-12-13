@@ -2,6 +2,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { AIMessage, BaseMessage, HumanMessage } from '@langchain/core/messages';
 import { tool } from '@langchain/core/tools';
 import { z } from 'zod';
+import { runCommandTool } from '../src/tools/shellTools.js';
+import { workspaceContext } from '../src/services/workspaceContext.js';
+import { WorkspaceWriteMode, PermissionMode } from '../src/enums/workspaceEnum.js';
 
 /**
  * Mock model router with per-provider response queues. Each queued item is
@@ -44,6 +47,24 @@ const failingTool = tool(
     throw new Error('disk on fire');
   },
   { name: 'broken', description: 'Always fails', schema: z.object({}) },
+);
+
+const writeFileMockTool = tool(
+  async ({ relativePath }: { relativePath: string; content: string }) => `Wrote ${relativePath}`,
+  {
+    name: 'write_file',
+    description: 'Write file mock',
+    schema: z.object({ relativePath: z.string(), content: z.string() }),
+  },
+);
+
+const editFileMockTool = tool(
+  async ({ relativePath }: { relativePath: string }) => `Edited ${relativePath}`,
+  {
+    name: 'edit_file',
+    description: 'Edit file mock',
+    schema: z.object({ relativePath: z.string(), oldText: z.string().optional(), newText: z.string().optional() }),
+  },
 );
 
 const toolCall = (name: string, args: object, id: string) =>
@@ -193,5 +214,99 @@ describe('runAgentLoop', () => {
     fakeState.queues.groq = [new Error('401 Invalid API Key')];
 
     await expect(runAgentLoop([new HumanMessage('go')], [echoTool])).rejects.toThrow(/quota/);
+  });
+
+  // ── Phase 1 Done When Tests ──
+
+  it('after compression the transcript still names every changed file', async () => {
+    fakeState.queues.primary = [
+      toolCall('write_file', { relativePath: 'src/alpha.ts', content: 'alpha' }, 'c1'),
+      toolCall('edit_file', { relativePath: 'src/beta.ts', oldText: 'x', newText: 'y' }, 'c2'),
+      toolCall('echo', { text: 'z'.repeat(95_000) }, 'c3'),
+      new AIMessage('done'),
+    ];
+
+    const result = await runAgentLoop(
+      [new HumanMessage('task')],
+      [writeFileMockTool, editFileMockTool, echoTool],
+      { maxToolRounds: 5 },
+    );
+
+    expect(result.compressed).toBe(true);
+
+    const lastInvocation = fakeState.invocations[fakeState.invocations.length - 1];
+    const messagesText = lastInvocation.messages.map((m) => String(m.content)).join('\n');
+    expect(messagesText).toContain('Files changed so far:');
+    expect(messagesText).toContain('src/alpha.ts (write, round 1)');
+    expect(messagesText).toContain('src/beta.ts (edit, round 2)');
+  });
+
+  it('a transcript with large write_file arguments triggers compression', async () => {
+    fakeState.queues.primary = [
+      toolCall('write_file', { relativePath: 'file1.ts', content: 'a'.repeat(35_000) }, 'c1'),
+      toolCall('write_file', { relativePath: 'file2.ts', content: 'b'.repeat(35_000) }, 'c2'),
+      toolCall('write_file', { relativePath: 'file3.ts', content: 'c'.repeat(35_000) }, 'c3'),
+      new AIMessage('done'),
+    ];
+
+    const result = await runAgentLoop(
+      [new HumanMessage('task')],
+      [writeFileMockTool],
+      { maxToolRounds: 5 },
+    );
+
+    expect(result.compressed).toBe(true);
+  });
+
+  it('aborting mid-loop stops within one round and kills a running sleep', async () => {
+    const controller = new AbortController();
+    const session = {
+      rootDir: process.cwd(),
+      writeMode: WorkspaceWriteMode.DIRECT,
+      permissionMode: PermissionMode.AUTO,
+    };
+
+    fakeState.queues.primary = [
+      toolCall('run_command', { command: 'node -e "setTimeout(()=>{}, 10000)"' }, 'c1'),
+      new AIMessage('should never reach here'),
+    ];
+
+    const startTime = Date.now();
+
+    setTimeout(() => {
+      controller.abort();
+    }, 50);
+
+    await expect(
+      workspaceContext.run(session, () =>
+        runAgentLoop([new HumanMessage('run sleep')], [runCommandTool], { signal: controller.signal }),
+      ),
+    ).rejects.toThrow(/aborted/i);
+
+    const elapsedMs = Date.now() - startTime;
+    expect(elapsedMs).toBeLessThan(3_000);
+    expect(fakeState.invocations.length).toBe(1);
+  });
+
+  it('hands off to backup provider after retries exhaust on transient 503 errors', async () => {
+    vi.useFakeTimers();
+    try {
+      fakeState.providers = ['primary', 'secondary'];
+      fakeState.queues.primary = [
+        new Error('503 Service Unavailable'),
+        new Error('503 Service Unavailable'),
+        new Error('503 Service Unavailable'),
+      ];
+      fakeState.queues.secondary = [new AIMessage('recovered on secondary')];
+
+      const pending = runAgentLoop([new HumanMessage('go')], [echoTool]);
+      await vi.advanceTimersByTimeAsync(15_000);
+      const result = await pending;
+
+      expect(result.content).toBe('recovered on secondary');
+      expect(result.handoffCount).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

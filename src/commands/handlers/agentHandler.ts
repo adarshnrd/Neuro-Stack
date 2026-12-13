@@ -1,5 +1,5 @@
 import { BaseMessage } from '@langchain/core/messages';
-import { CommandArgs, CommandHandler, CommandResult } from '../../types/commandTypes.js';
+import { CommandArgs, CommandExecutionOptions, CommandHandler, CommandResult } from '../../types/commandTypes.js';
 import { CommandName } from '../../enums/commandEnum.js';
 import { AssembledContext, ContextService } from '../../services/contextService.js';
 import { PromptInjector } from '../../memory/promptInjector.js';
@@ -10,6 +10,8 @@ import { AGENT_USAGE_GUIDE, AGENT_COMMAND_DESCRIPTION, AGENT_TOOL_GUIDANCE } fro
 import { changeSetService } from '../../services/changeSetService.js';
 import { changeSetContext } from '../../services/changeSetContext.js';
 import { FileChangeStatus } from '../../enums/reviewEnum.js';
+import { findSessionById } from '../../database/sessionRepository.js';
+import { requireAdmin } from './prHandlerUtil.js';
 
 // ─── Module-scoped logger (not part of instance state) ───────────────────────
 const log = createChildLogger('agentHandler');
@@ -53,7 +55,14 @@ export class AgentHandler implements CommandHandler {
    * @param sessionId - Active session identifier used for context and logging.
    * @returns A {@link CommandResult} whose `message` field contains the LLM's Markdown response.
    */
-  public async execute(args: CommandArgs, sessionId: string): Promise<CommandResult> {
+  public async execute(
+    args: CommandArgs,
+    sessionId: string,
+    options?: CommandExecutionOptions,
+  ): Promise<CommandResult> {
+    const authError = await requireAdmin(sessionId);
+    if (authError) return authError;
+
     const requirement = this.extractRequirement(args);
 
     log.info('Executing AGENT handler', {
@@ -66,7 +75,7 @@ export class AgentHandler implements CommandHandler {
       return this.buildUsageResult(sessionId);
     }
 
-    return this.runAgentPipeline(requirement, sessionId);
+    return this.runAgentPipeline(requirement, sessionId, options);
   }
 
   // ── Private helpers ─────────────────────────────────────────────────────────
@@ -107,8 +116,13 @@ export class AgentHandler implements CommandHandler {
   private async runAgentPipeline(
     requirement: string,
     sessionId: string,
+    options?: CommandExecutionOptions,
   ): Promise<CommandResult> {
     try {
+      const explicitModel = options?.model && options.model !== 'auto' ? options.model : undefined;
+      const session = explicitModel ? null : await findSessionById(sessionId).catch(() => null);
+      const preferredModel = explicitModel ?? session?.model ?? undefined;
+
       const context = await this.loadContext(sessionId);
       const messages = this.buildMessages(context, requirement);
 
@@ -118,7 +132,10 @@ export class AgentHandler implements CommandHandler {
       // Run the tool loop within the async context so file tools stage writes
       // into this changeset
       const content = await changeSetContext.run(changeSet.changeSetId, async () => {
-        return await this.runToolLoop(messages, sessionId);
+        return await this.runToolLoop(messages, sessionId, {
+          preferredModel,
+          queryId: options?.queryId,
+        });
       });
 
       // Finalize the changeset since execution is over
@@ -126,9 +143,9 @@ export class AgentHandler implements CommandHandler {
 
       // Get updated changeset to count file modifications
       const updatedCs = changeSetService.getChangeSet(changeSet.changeSetId);
-      const filesAdded = updatedCs?.files.filter(f => f.status === FileChangeStatus.ADDED).length || 0;
-      const filesModified = updatedCs?.files.filter(f => f.status === FileChangeStatus.MODIFIED).length || 0;
-      const filesDeleted = updatedCs?.files.filter(f => f.status === FileChangeStatus.DELETED).length || 0;
+      const filesAdded = updatedCs?.files.filter((f) => f.status === FileChangeStatus.ADDED).length || 0;
+      const filesModified = updatedCs?.files.filter((f) => f.status === FileChangeStatus.MODIFIED).length || 0;
+      const filesDeleted = updatedCs?.files.filter((f) => f.status === FileChangeStatus.DELETED).length || 0;
 
       const hasChanges = (filesAdded + filesModified + filesDeleted) > 0;
 
@@ -170,10 +187,12 @@ export class AgentHandler implements CommandHandler {
    * @returns Ordered array of {@link BaseMessage} objects ready for LLM invocation.
    */
   private buildMessages(context: AssembledContext, requirement: string): BaseMessage[] {
-    return this.promptInjector.buildPrompt(
-      `${context.systemRules}\n\n${AGENT_TOOL_GUIDANCE}`,
-      context.commandTemplate,
-      context.learnedPatterns,
+    return this.promptInjector.build3LayerPrompt(
+      {
+        systemRules: `${context.systemRules}\n\n${AGENT_TOOL_GUIDANCE}`,
+        taskContract: context.commandTemplate,
+        contextDelta: context.learnedPatterns,
+      },
       requirement,
     );
   }
@@ -188,15 +207,23 @@ export class AgentHandler implements CommandHandler {
    * @returns The agent's final response as a plain string.
    * @throws Re-throws any error from the loop so the caller can handle it uniformly.
    */
-  private async runToolLoop(messages: BaseMessage[], sessionId: string): Promise<string> {
+  private async runToolLoop(
+    messages: BaseMessage[],
+    sessionId: string,
+    loopOptions?: { preferredModel?: string; queryId?: string },
+  ): Promise<string> {
     log.info('Starting agent tool loop', {
       source: 'agentHandler#runToolLoop',
       sessionId,
       messageCount: messages.length,
+      preferredModel: loopOptions?.preferredModel,
     });
 
     const loopStartTime = Date.now();
-    const result = await runAgentLoop(messages, ALL_FILE_TOOLS);
+    const result = await runAgentLoop(messages, ALL_FILE_TOOLS, {
+      preferredModel: loopOptions?.preferredModel,
+      queryId: loopOptions?.queryId,
+    });
 
     log.info('Agent tool loop finished', {
       source: 'agentHandler#runToolLoop',

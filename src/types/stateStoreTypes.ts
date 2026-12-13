@@ -29,12 +29,14 @@ export interface ProgressEvent {
 export interface StoredPlan {
   requirement: string;
   criteria: { text: string; done: boolean }[];
+  allowedWriteScope?: string[];
+  effortTier?: string;
 }
 
 /**
  * The compact, model-portable "onboarding packet" reconstructed from the state
- * store on resume — spec + pending work + rolling summary + open issues. This
- * is what a fresh model (same or different) re-ingests to continue seamlessly.
+ * store on resume — spec + pending work + rolling summary + open issues + failure ledger.
+ * This is what a fresh model (same or different) re-ingests to continue seamlessly.
  */
 export interface OnboardingPacket {
   requirement: string;
@@ -44,4 +46,6 @@ export interface OnboardingPacket {
   openIssues: string;
   decisions: string;
   priorIterations: number;
+  sessionFailures?: string[];
+  allowedWriteScope?: string[];
 }

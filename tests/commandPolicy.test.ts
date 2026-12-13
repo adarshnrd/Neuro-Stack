@@ -4,7 +4,7 @@ import { CommandRisk, PermissionMode } from '../src/enums/workspaceEnum.js';
 
 describe('classifyCommand', () => {
   it('treats ordinary dev commands as normal', () => {
-    for (const cmd of ['npm install', 'npm test', 'npx vite build', 'mkdir src', 'node index.js', 'git status', 'ls -la', 'cat package.json']) {
+    for (const cmd of ['npm install', 'npm test', 'npm test 2>/dev/null', 'npx vite build', 'mkdir src', 'node index.js', 'git status', 'ls -la', 'cat package.json']) {
       expect(classifyCommand(cmd).risk, cmd).toBe(CommandRisk.NORMAL);
     }
   });
@@ -12,6 +12,25 @@ describe('classifyCommand', () => {
   it('flags recursive force delete as high risk', () => {
     expect(classifyCommand('rm -rf node_modules').risk).toBe(CommandRisk.HIGH);
     expect(classifyCommand('rm -fr build').risk).toBe(CommandRisk.HIGH);
+  });
+
+  it('flags Windows destructive commands as high risk', () => {
+    expect(classifyCommand('Remove-Item -Recurse -Force x').risk).toBe(CommandRisk.HIGH);
+    expect(classifyCommand('rd /s /q x').risk).toBe(CommandRisk.HIGH);
+    expect(classifyCommand('rmdir /s /q x').risk).toBe(CommandRisk.HIGH);
+    expect(classifyCommand('del /s /q x').risk).toBe(CommandRisk.HIGH);
+    expect(classifyCommand('format d:').risk).toBe(CommandRisk.HIGH);
+    expect(classifyCommand('reg delete HKLM\\Software\\Test').risk).toBe(CommandRisk.HIGH);
+    expect(classifyCommand('Stop-Computer').risk).toBe(CommandRisk.HIGH);
+  });
+
+  it('flags git mutations as high risk', () => {
+    expect(classifyCommand('git push').risk).toBe(CommandRisk.HIGH);
+    expect(classifyCommand('git commit -m "test"').risk).toBe(CommandRisk.HIGH);
+    expect(classifyCommand('git checkout .').risk).toBe(CommandRisk.HIGH);
+    expect(classifyCommand('git rebase main').risk).toBe(CommandRisk.HIGH);
+    expect(classifyCommand('git merge feature').risk).toBe(CommandRisk.HIGH);
+    expect(classifyCommand('git stash').risk).toBe(CommandRisk.HIGH);
   });
 
   it('flags deletes targeting root or home', () => {
