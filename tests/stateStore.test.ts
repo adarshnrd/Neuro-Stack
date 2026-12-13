@@ -78,6 +78,27 @@ describe('StateStore', () => {
     expect(await fs.readFile(snap, 'utf-8')).toBe('original');
   });
 
+  it('leaves the true original in the snapshot after multiple writes', async () => {
+    const state = await store.init('g', []);
+    const target = path.join(dir, 'file.txt');
+    await fs.writeFile(target, 'true-original');
+
+    // First snapshot
+    await store.snapshotFile('file.txt', target, state.runId);
+    await fs.writeFile(target, 'agent-version-1');
+
+    // Second snapshot should be ignored
+    await store.snapshotFile('file.txt', target, state.runId);
+    await fs.writeFile(target, 'agent-version-2');
+
+    const snap = path.join(dir, '.neurostack', 'snapshots', state.runId, 'file.txt');
+    expect(await fs.readFile(snap, 'utf-8')).toBe('true-original');
+
+    // Restore snapshots restores true-original
+    await store.restoreSnapshots(state.runId);
+    expect(await fs.readFile(target, 'utf-8')).toBe('true-original');
+  });
+
   it('acquires and releases the lock; blocks a second live acquire', async () => {
     await store.init('g', []);
     await store.acquireLock();

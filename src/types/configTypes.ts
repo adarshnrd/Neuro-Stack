@@ -52,7 +52,7 @@ export interface AuthConfig {
 
 export interface FolderAgentConfig {
   /** Base directory the web folder-picker is allowed to browse within. */
-  browseRoot: string;
+  browseRoot?: string;
 }
 
 export interface ProviderCredentials {

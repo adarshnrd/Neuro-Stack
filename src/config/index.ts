@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import crypto from 'crypto';
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import * as dotenv from 'dotenv';
 import { AppConfig } from '../types/index.js';
@@ -182,6 +181,6 @@ export const config: AppConfig = {
       : undefined,
   },
   folderAgent: {
-    browseRoot: parsedEnv.FOLDER_AGENT_ROOT ? path.resolve(parsedEnv.FOLDER_AGENT_ROOT) : os.homedir(),
+    browseRoot: parsedEnv.FOLDER_AGENT_ROOT ? path.resolve(parsedEnv.FOLDER_AGENT_ROOT) : undefined,
   },
 };

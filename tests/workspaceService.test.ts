@@ -57,3 +57,18 @@ describe('openWorkspace', () => {
     await expect(openWorkspace(os.homedir())).rejects.toThrow(/sensitive root/i);
   });
 });
+
+describe('resolveAllowedFolder', () => {
+  it('allows paths across any drive when browseRoot is unset', async () => {
+    const { resolveAllowedFolder } = await import('../src/services/workspaceService.js');
+    const { config } = await import('../src/config/index.js');
+    const prev = config.folderAgent.browseRoot;
+    config.folderAgent.browseRoot = undefined;
+    try {
+      const sample = process.platform === 'win32' ? 'D:\\Projects\\app' : '/opt/projects/app';
+      expect(resolveAllowedFolder(sample)).toBe(path.resolve(sample));
+    } finally {
+      config.folderAgent.browseRoot = prev;
+    }
+  });
+});

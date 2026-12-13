@@ -41,6 +41,9 @@ document.addEventListener('DOMContentLoaded', () => {
   // bound session, prompts run the autonomous folder agent there instead of the
   // conversational model — so different sessions can work on different projects.
   const sessionFolders     = new Map(); // sessionId → bound project folder
+  const sessionModels      = new Map(); // sessionId → selected AI model
+  const sessionModelSwitches = new Map(); // sessionId → model switch info (failover events)
+  const sessionModelSelect = document.getElementById('session-model-select');
   const folderBtn          = document.getElementById('folder-btn');
   const folderBar          = document.getElementById('folder-bar');
   const folderBarPath      = document.getElementById('folder-bar-path');
@@ -70,6 +73,9 @@ document.addEventListener('DOMContentLoaded', () => {
   setStatus('ready', 'Ready');
   fetchCommands();
   checkAuth();
+  initActionChips();
+  initVoiceRecording();
+  initModelSwitchBanner();
 
   // ── New Session button (static button from template) ──
   newSessionBtn?.addEventListener('click', createNewSession);
@@ -121,6 +127,7 @@ document.addEventListener('DOMContentLoaded', () => {
         currentUser = data.user;
         renderUserInfo();
         initFolderMode();
+        initModelSelector();
         loadSessions();
       } else {
         window.location.href = '/signin';
@@ -135,7 +142,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (userInfoEl && currentUser) {
       userInfoEl.innerHTML = `
         <span class="user-name">${escapeHtml(currentUser.username)}</span>
-        <span class="user-role">${currentUser.role}</span>
+        <span class="user-role">${escapeHtml(currentUser.role)}</span>
         <button id="logout-btn" class="logout-btn" title="Logout">🚪</button>
       `;
       document.getElementById('logout-btn')?.addEventListener('click', handleLogout);
@@ -157,9 +164,20 @@ document.addEventListener('DOMContentLoaded', () => {
       const data = await res.json();
       const sessions = data.sessions || [];
       sessionFolders.clear();
-      sessions.forEach((s) => { if (s.folderPath) sessionFolders.set(s.id, s.folderPath); });
+      sessionModels.clear();
+      sessions.forEach((s) => {
+        if (s.folderPath) sessionFolders.set(s.id, s.folderPath);
+        if (s.model) sessionModels.set(s.id, s.model);
+      });
+      // Re-apply active failover effective model for any live session until the user manually picks another
+      sessionModelSwitches.forEach((sw, sid) => {
+        if (sw?.switched && sw.effectiveModel) {
+          sessionModels.set(sid, sw.effectiveModel);
+        }
+      });
       renderSessionList(sessions);
       renderFolderBar();
+      updateModelSelect();
       const viewedSession = sessions.find((s) => s.id === sessionId);
       if (viewedSession?.title) updateSessionHeaderTitle(viewedSession.title);
 
@@ -238,6 +256,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     showWelcomeScreen();
     updateSessionHeaderTitle('New Session');
+    hideModelSwitchBanner();
+    hideFailoverIndicator();
     refreshViewState();
 
     // Remove active highlight from all sidebar sessions
@@ -257,6 +277,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
     showChatArea();
     setStatus('thinking', 'Loading...');
+    hideModelSwitchBanner();
+    const activeSwitch = sessionModelSwitches.get(newSessionId);
+    if (activeSwitch) {
+      renderFailoverBadge(activeSwitch);
+    } else {
+      hideFailoverIndicator();
+    }
 
     // Load conversation history for this session
     await loadConversationHistory();
@@ -445,12 +472,22 @@ document.addEventListener('DOMContentLoaded', () => {
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: text, sessionId: targetSession }),
+        body: JSON.stringify({
+          message: text,
+          sessionId: targetSession,
+          model: sessionModelSelect?.value || 'auto',
+        }),
       });
       const data = await res.json();
 
       removeTypingIndicator(typingRow);
       liveRows.delete(targetSession);
+
+      // Handle automatic model switch/failover notification
+      if (data && data.modelSwitch && data.modelSwitch.switched) {
+        handleModelSwitch(data.modelSwitch, targetSession);
+      }
+
       // If the user moved to another session, the reply is already saved to this
       // session's history and will show when they come back.
       if (!isViewing(targetSession)) return;
@@ -491,6 +528,383 @@ document.addEventListener('DOMContentLoaded', () => {
       setStatus('ready', 'Ready');
     }
     renderFolderBar();
+    updateModelSelect();
+  }
+
+  function updateModelSelect() {
+    if (!sessionModelSelect) return;
+    const model = sessionId ? sessionModels.get(sessionId) || 'auto' : 'auto';
+    sessionModelSelect.value = model;
+  }
+
+  async function initModelSelector() {
+    if (!sessionModelSelect) return;
+    try {
+      const res = await fetch('/api/models');
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.models)) {
+        sessionModelSelect.innerHTML = '';
+
+        // Group models cleanly by category using <optgroup>
+        const categories = new Map();
+        data.models.forEach((m) => {
+          const category = m.category || 'General';
+          if (!categories.has(category)) {
+            categories.set(category, []);
+          }
+          categories.get(category).push(m);
+        });
+
+        for (const [categoryName, modelItems] of categories.entries()) {
+          const optgroup = document.createElement('optgroup');
+          optgroup.label = categoryName;
+
+          modelItems.forEach((m) => {
+            const opt = document.createElement('option');
+            opt.value = m.id;
+            opt.textContent = m.name;
+            opt.title = m.description || '';
+
+            // Handle unconfigured models or voice-only models
+            if (!m.configured && m.id !== 'auto') {
+              opt.disabled = true;
+              opt.textContent += ' (Key missing)';
+            } else if (m.id.startsWith('whisper-')) {
+              opt.disabled = true;
+              opt.textContent += ' (Voice engine)';
+              opt.title = 'Whisper powers speech transcription via the microphone button';
+            }
+
+            optgroup.appendChild(opt);
+          });
+
+          sessionModelSelect.appendChild(optgroup);
+        }
+        updateModelSelect();
+      }
+    } catch (err) {
+      console.warn('Failed to fetch models list', err);
+    }
+
+    sessionModelSelect.addEventListener('change', async () => {
+      const selected = sessionModelSelect.value;
+      if (!sessionId) return;
+      sessionModels.set(sessionId, selected);
+      sessionModelSwitches.delete(sessionId);
+      hideFailoverIndicator();
+      hideModelSwitchBanner();
+      try {
+        const res = await fetch(`/api/sessions/${sessionId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: selected === 'auto' ? null : selected }),
+        });
+        if (!res.ok) {
+          console.warn('Failed to update session model', res.status);
+        }
+      } catch (err) {
+        console.warn('Failed to update session model', err);
+      }
+    });
+  }
+
+  // ═══════════════════════════════════════════════
+  //  MODEL FAILOVER & AUTO-SWITCH UI
+  // ═══════════════════════════════════════════════
+
+  function handleModelSwitch(switchInfo, targetSession) {
+    if (!switchInfo || !switchInfo.switched) return;
+    sessionModelSwitches.set(targetSession, switchInfo);
+    sessionModels.set(targetSession, switchInfo.effectiveModel);
+
+    if (isViewing(targetSession)) {
+      renderModelSwitchUI(switchInfo);
+    }
+  }
+
+  function renderModelSwitchUI(switchInfo) {
+    if (sessionModelSelect && switchInfo.effectiveModel) {
+      const hasOption = Array.from(sessionModelSelect.options).some(
+        (opt) => opt.value === switchInfo.effectiveModel,
+      );
+      if (hasOption) {
+        sessionModelSelect.value = switchInfo.effectiveModel;
+      }
+    }
+
+    renderFailoverBadge(switchInfo);
+
+    const banner = document.getElementById('model-switch-banner');
+    const bannerText = document.getElementById('model-switch-text');
+    if (banner && bannerText) {
+      const reasonLabel = formatFailoverReason(switchInfo.reason);
+      bannerText.textContent = `Auto-Failover: Switched from ${switchInfo.originalModel} to ${switchInfo.effectiveModel} (${reasonLabel}).`;
+      banner.classList.remove('hidden');
+      banner.style.display = 'flex';
+    }
+
+    showToast(`Model switched to ${switchInfo.effectiveModel.split('/').pop() || switchInfo.effectiveModel}`);
+  }
+
+  function renderFailoverBadge(switchInfo) {
+    const indicator = document.getElementById('failover-indicator');
+    const label = document.getElementById('failover-label');
+    if (indicator && label) {
+      const shortName = switchInfo.effectiveModel.split('/').pop() || switchInfo.effectiveModel;
+      label.textContent = `Switched (${shortName})`;
+      indicator.title = `Model failover active: Switched from ${switchInfo.originalModel} to ${switchInfo.effectiveModel} due to ${formatFailoverReason(switchInfo.reason)}`;
+      indicator.classList.remove('hidden');
+      indicator.style.display = 'inline-flex';
+    }
+  }
+
+  function formatFailoverReason(reason) {
+    switch (reason) {
+      case 'rate_limit':
+        return 'Rate limit reached (429/TPM/RPM)';
+      case 'context_limit':
+        return 'Context length limit exceeded (413)';
+      case 'model_unavailable':
+        return 'Model temporarily unavailable or overloaded';
+      case 'unauthorized':
+        return 'Provider auth or quota issue';
+      default:
+        return reason || 'Failover condition triggered';
+    }
+  }
+
+  function hideModelSwitchBanner() {
+    const banner = document.getElementById('model-switch-banner');
+    if (banner) {
+      banner.classList.add('hidden');
+      banner.style.display = 'none';
+    }
+  }
+
+  function hideFailoverIndicator() {
+    const indicator = document.getElementById('failover-indicator');
+    if (indicator) {
+      indicator.classList.add('hidden');
+      indicator.style.display = 'none';
+    }
+  }
+
+  function initModelSwitchBanner() {
+    const closeBtn = document.getElementById('model-switch-close');
+    closeBtn?.addEventListener('click', hideModelSwitchBanner);
+    // Explicitly guarantee hidden at startup
+    hideModelSwitchBanner();
+    hideFailoverIndicator();
+  }
+
+  // ═══════════════════════════════════════════════
+  //  TOOLBAR ACTION CHIPS (@PLAN / @GRILL)
+  // ═══════════════════════════════════════════════
+
+  function initActionChips() {
+    document.querySelectorAll('.toolbar-action-chip').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const cmd = chip.dataset.command;
+        if (!cmd) return;
+        const current = inputEl.value.trim();
+        if (!current.startsWith(cmd.trim())) {
+          inputEl.value = cmd + (current ? current : '');
+        }
+        inputEl.focus();
+        inputEl.style.height = 'auto';
+        inputEl.style.height = Math.min(inputEl.scrollHeight, 180) + 'px';
+      });
+    });
+  }
+
+  // ═══════════════════════════════════════════════
+  //  VOICE INPUT (GROQ WHISPER)
+  // ═══════════════════════════════════════════════
+
+  function initVoiceRecording() {
+    const voiceBtn = document.getElementById('voice-btn');
+    const recStatus = document.getElementById('voice-recording-status');
+    const statusText = document.getElementById('voice-status-text');
+    const idleIcon = document.getElementById('voice-icon-idle');
+    const recordingIcon = document.getElementById('voice-icon-recording');
+    if (!voiceBtn) return;
+
+    let mediaRecorder = null;
+    let audioChunks = [];
+    let isRecording = false;
+
+    // Helper to toggle visual feedback states
+    function setRecordingState(active) {
+      if (active) {
+        voiceBtn.classList.add('recording');
+        voiceBtn.classList.remove('transcribing');
+        voiceBtn.title = 'Recording active — click microphone again to stop and transcribe';
+        if (idleIcon) {
+          idleIcon.classList.add('hidden');
+          idleIcon.style.display = 'none';
+        }
+        if (recordingIcon) {
+          recordingIcon.classList.remove('hidden');
+          recordingIcon.style.display = 'inline-flex';
+        }
+        if (recStatus) {
+          recStatus.classList.remove('hidden', 'transcribing');
+          recStatus.style.display = 'flex';
+        }
+        if (statusText) {
+          statusText.textContent = '🔴 Mic is ON — Speak now. Click mic button again to stop and transcribe.';
+        }
+      } else {
+        voiceBtn.classList.remove('recording', 'transcribing');
+        voiceBtn.title = 'Voice Input (Groq Whisper) — click to speak';
+        if (idleIcon) {
+          idleIcon.classList.remove('hidden');
+          idleIcon.style.display = 'inline-flex';
+        }
+        if (recordingIcon) {
+          recordingIcon.classList.add('hidden');
+          recordingIcon.style.display = 'none';
+        }
+        if (recStatus) {
+          recStatus.classList.add('hidden');
+          recStatus.classList.remove('transcribing');
+          recStatus.style.display = 'none';
+        }
+      }
+    }
+
+    function setTranscribingState() {
+      voiceBtn.classList.remove('recording');
+      voiceBtn.classList.add('transcribing');
+      voiceBtn.title = 'Transcribing voice input via Groq Whisper...';
+      if (recStatus) {
+        recStatus.classList.remove('hidden');
+        recStatus.classList.add('transcribing');
+        recStatus.style.display = 'flex';
+      }
+      if (statusText) {
+        statusText.textContent = '⏳ Transcribing speech via Groq Whisper...';
+      }
+    }
+
+    // Ensure status is hidden at initial page load
+    setRecordingState(false);
+
+    voiceBtn.addEventListener('click', async () => {
+      if (voiceBtn.classList.contains('transcribing')) return;
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        showToast('Voice recording is not supported in this browser.');
+        return;
+      }
+
+      // If already recording -> user clicked to STOP recording and start transcribing
+      if (isRecording) {
+        isRecording = false;
+        if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+          mediaRecorder.stop();
+        }
+        return;
+      }
+
+      // Start recording
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioChunks = [];
+
+        let mimeType = '';
+        if (typeof MediaRecorder.isTypeSupported === 'function') {
+          if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
+            mimeType = 'audio/webm;codecs=opus';
+          } else if (MediaRecorder.isTypeSupported('audio/webm')) {
+            mimeType = 'audio/webm';
+          } else if (MediaRecorder.isTypeSupported('audio/mp4')) {
+            mimeType = 'audio/mp4';
+          }
+        }
+
+        mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+
+        mediaRecorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) {
+            audioChunks.push(e.data);
+          }
+        };
+
+        mediaRecorder.onstop = async () => {
+          // Immediately stop audio tracks to release microphone hardware
+          stream.getTracks().forEach((track) => track.stop());
+
+          const audioBlob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+          if (audioBlob.size < 500) {
+            // Ignored click or too short
+            setRecordingState(false);
+            return;
+          }
+
+          setTranscribingState();
+
+          const reader = new FileReader();
+          reader.readAsDataURL(audioBlob);
+          reader.onloadend = async () => {
+            const base64Audio = reader.result;
+            if (typeof base64Audio !== 'string') {
+              setRecordingState(false);
+              return;
+            }
+
+            try {
+              const res = await fetch('/api/voice/transcribe', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  audioBase64: base64Audio,
+                  model: 'whisper-large-v3-turbo',
+                }),
+              });
+              const data = await res.json();
+              if (res.ok && data.text) {
+                const transcribed = data.text.trim();
+                if (transcribed) {
+                  // Put the transcribed text in the text area so the user can review and edit before sending!
+                  const currentVal = inputEl.value;
+                  if (currentVal && currentVal.trim().length > 0) {
+                    inputEl.value = currentVal.trim() + ' ' + transcribed;
+                  } else {
+                    inputEl.value = transcribed;
+                  }
+                  // Resize textarea to accommodate content
+                  inputEl.style.height = 'auto';
+                  inputEl.style.height = Math.min(inputEl.scrollHeight, 180) + 'px';
+                  // Focus and position cursor at end so user can edit right away
+                  inputEl.focus();
+                  inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
+                  showToast('Transcribed! You can edit the text before sending.');
+                } else {
+                  showToast('No speech detected.');
+                }
+              } else {
+                showToast(data.content || 'Voice transcription failed.');
+              }
+            } catch (err) {
+              console.error('Voice transcription request failed', err);
+              showToast('Voice transcription failed.');
+            } finally {
+              setRecordingState(false);
+              refreshViewState();
+            }
+          };
+        };
+
+        mediaRecorder.start();
+        isRecording = true;
+        setRecordingState(true);
+      } catch (err) {
+        console.error('Microphone access denied or error:', err);
+        showToast('Microphone access denied.');
+        isRecording = false;
+        setRecordingState(false);
+      }
+    });
   }
 
   /** Creates the DB session on first use so the exchange is saved to history. */
@@ -502,6 +916,15 @@ document.addEventListener('DOMContentLoaded', () => {
       if (data.session) {
         sessionId = data.session.id;
         isNewSessionPending = false;
+        const selectedModel = sessionModelSelect?.value;
+        if (selectedModel && selectedModel !== 'auto') {
+          sessionModels.set(sessionId, selectedModel);
+          await fetch(`/api/sessions/${sessionId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: selectedModel }),
+          }).catch(() => {});
+        }
       }
     } catch (err) {
       console.error('Failed to auto-create session', err);
@@ -615,14 +1038,15 @@ document.addEventListener('DOMContentLoaded', () => {
   function openFolderPicker() {
     if (isBusy(sessionId)) return;
     folderModal.classList.remove('hidden');
-    browseFolders((sessionId && sessionFolders.get(sessionId)) || null);
+    const bound = sessionId && sessionFolders.get(sessionId);
+    browseFolders(bound || null, !!bound);
   }
 
   function closeFolderPicker() {
     folderModal.classList.add('hidden');
   }
 
-  async function browseFolders(targetPath) {
+  async function browseFolders(targetPath, fallbackOnError = false) {
     folderCurrentPath.textContent = 'Loading…';
     folderDirList.innerHTML = '';
     try {
@@ -631,8 +1055,8 @@ document.addEventListener('DOMContentLoaded', () => {
       const data = await res.json();
 
       if (!res.ok) {
-        // e.g. a folder that is now outside FOLDER_AGENT_ROOT — fall back to the root
-        if (targetPath) return browseFolders(null);
+        // Initial open on a stale bound folder outside root falls back to default root
+        if (fallbackOnError && targetPath) return browseFolders(null, false);
         folderCurrentPath.textContent = data.content || 'Cannot browse folders.';
         return;
       }
@@ -641,6 +1065,31 @@ document.addEventListener('DOMContentLoaded', () => {
       browseParent = data.parent;
       folderCurrentPath.textContent = data.current;
       folderParentBtn.disabled = !data.parent;
+
+      const drivesContainer = document.getElementById('folder-modal-drives');
+      const drivesRow = document.getElementById('folder-modal-drives-row');
+      if (drivesContainer && Array.isArray(data.drives) && data.drives.length > 0) {
+        if (drivesRow) drivesRow.style.display = 'flex';
+        drivesContainer.innerHTML = '';
+        data.drives.forEach((drive) => {
+          const pill = document.createElement('button');
+          pill.className = 'folder-drive-pill';
+          const cleanName = drive.replace(/[\\\/]+$/, '') || '/';
+          pill.textContent = cleanName;
+          const currentNorm = (data.current || '').toUpperCase();
+          const driveNorm = drive.toUpperCase();
+          if (currentNorm.startsWith(driveNorm)) {
+            pill.classList.add('active');
+          }
+          pill.addEventListener('click', (e) => {
+            e.preventDefault();
+            browseFolders(drive);
+          });
+          drivesContainer.appendChild(pill);
+        });
+      } else if (drivesRow) {
+        drivesRow.style.display = 'none';
+      }
 
       if (data.dirs.length === 0) {
         const empty = document.createElement('li');
@@ -725,7 +1174,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const res = await fetch('/api/folder/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: folder, prompt, resume, mode: folderModeSelect.value, sessionId: targetSession }),
+      body: JSON.stringify({
+        path: folder,
+        prompt,
+        resume,
+        mode: folderModeSelect.value,
+        sessionId: targetSession,
+        model: sessionModelSelect?.value || 'auto',
+      }),
     });
 
     if (!res.ok || !res.body) {

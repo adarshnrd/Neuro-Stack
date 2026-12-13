@@ -80,4 +80,29 @@ describe('run_command tool', () => {
     );
     expect(result.toLowerCase()).toContain((await fs.realpath(dir)).toLowerCase());
   });
+
+  it('does not leak parent secrets in process.env to child commands', async () => {
+    process.env.FAKE_SECRET_KEY = 'super_secret_value_12345';
+    try {
+      const inspectEnvCmd = 'node -e "console.log(process.env.FAKE_SECRET_KEY || \'NOT_FOUND\')"';
+      const result = await workspaceContext.run(
+        session({ rootDir: dir, permissionMode: PermissionMode.AUTO }),
+        () => invoke(inspectEnvCmd),
+      );
+      expect(result).toContain('NOT_FOUND');
+      expect(result).not.toContain('super_secret_value_12345');
+    } finally {
+      delete process.env.FAKE_SECRET_KEY;
+    }
+  });
+
+  it('retains head and rolling tail including the last line for 50,000 character output', async () => {
+    const printBigCmd = 'node -e "process.stdout.write(\'A\'.repeat(50000) + \'\\nFINAL_SUMMARY_LINE\')"';
+    const result = await workspaceContext.run(
+      session({ rootDir: dir, permissionMode: PermissionMode.AUTO }),
+      () => invoke(printBigCmd),
+    );
+    expect(result).toContain('truncated');
+    expect(result).toContain('FINAL_SUMMARY_LINE');
+  });
 });

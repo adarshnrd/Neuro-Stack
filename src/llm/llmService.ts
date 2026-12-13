@@ -4,6 +4,7 @@ import { config } from '../config/index.js';
 import { ModelRole } from '../enums/index.js';
 import { resolveRoleChain } from './modelRouter.js';
 import { createChildLogger, withQueryId } from '../logger/index.js';
+import { ModelSwitchInfo } from '../types/chatTypes.js';
 
 const log = createChildLogger('llmService');
 
@@ -12,7 +13,7 @@ const BASE_DELAY_MS = 1000;
 
 /** Anything with a message-array invoke — a chat model or a tool-bound runnable. */
 export interface InvocableModel {
-  invoke(messages: BaseMessage[], options?: { timeout?: number }): Promise<BaseMessage>;
+  invoke(messages: BaseMessage[], options?: { timeout?: number; signal?: AbortSignal }): Promise<BaseMessage>;
 }
 
 /**
@@ -31,20 +32,31 @@ export enum ProviderErrorKind {
   FATAL = 'fatal',
 }
 
-const EXHAUSTED_RE =
-  /quota|exceeded your current quota|rate.?limit|too many requests|429|resource[_ ]?exhausted|tokens per (minute|day)|\bTPM\b|\bRPM\b|\bRPD\b|request too large|context length|maximum context|context window|too many tokens|\b413\b/i;
+const CONTEXT_LIMIT_RE =
+  /context length|maximum context|context window|too many tokens|\b413\b|request too large/i;
+const RATE_LIMIT_RE =
+  /quota|exceeded your current quota|rate.?limit|too many requests|429|resource[_ ]?exhausted|tokens per (minute|day)|\bTPM\b|\bRPM\b|\bRPD\b/i;
+const UNAUTHORIZED_RE =
+  /\b401\b|\b403\b|invalid[_ ]api[_ ]key|api key not valid|incorrect api key|unauthori[sz]ed|permission[_ ]denied|authentication/i;
 const RETRYABLE_RE =
   /high demand|overloaded|\b502\b|\b503\b|\b504\b|ECONNRESET|ETIMEDOUT|ENOTFOUND|fetch failed|socket hang up|network|aborted due to timeout|TimeoutError|timed? ?out/i;
 
-const UNAUTHORIZED_RE =
-  /\b401\b|\b403\b|invalid[_ ]api[_ ]key|api key not valid|incorrect api key|unauthori[sz]ed|permission[_ ]denied|authentication/i;
-
 export function classifyProviderError(error: unknown): ProviderErrorKind {
   const message = error instanceof Error ? error.message : String(error);
-  if (EXHAUSTED_RE.test(message)) return ProviderErrorKind.EXHAUSTED;
+  if (CONTEXT_LIMIT_RE.test(message) || RATE_LIMIT_RE.test(message)) return ProviderErrorKind.EXHAUSTED;
   if (UNAUTHORIZED_RE.test(message)) return ProviderErrorKind.UNAUTHORIZED;
   if (RETRYABLE_RE.test(message)) return ProviderErrorKind.RETRYABLE;
   return ProviderErrorKind.FATAL;
+}
+
+export function classifyFailoverReason(
+  error: unknown,
+): 'rate_limit' | 'context_limit' | 'model_unavailable' | 'unauthorized' {
+  const message = error instanceof Error ? error.message : String(error);
+  if (CONTEXT_LIMIT_RE.test(message)) return 'context_limit';
+  if (RATE_LIMIT_RE.test(message)) return 'rate_limit';
+  if (UNAUTHORIZED_RE.test(message)) return 'unauthorized';
+  return 'model_unavailable';
 }
 
 /** True when the error means the current provider is out of capacity (should fail over). */
@@ -95,9 +107,10 @@ export async function invokeModelWithRetry(
   messages: BaseMessage[],
   queryId?: string,
   label: string = 'model',
+  signal?: AbortSignal,
 ): Promise<BaseMessage> {
   const traceLog = queryId ? withQueryId(log, queryId) : log;
-  return invokeWithRetryInternal(model, messages, traceLog, label);
+  return invokeWithRetryInternal(model, messages, traceLog, label, signal);
 }
 
 async function invokeWithRetryInternal(
@@ -105,12 +118,16 @@ async function invokeWithRetryInternal(
   messages: BaseMessage[],
   traceLog: Logger,
   label: string,
+  signal?: AbortSignal,
 ): Promise<BaseMessage> {
   for (let attempt = 1; ; attempt++) {
+    if (signal?.aborted) {
+      throw new Error('Operation aborted');
+    }
     try {
       const startTime = Date.now();
       // A hung provider must not stall the request forever — a timeout is retried like a network blip
-      const response = await model.invoke(messages, { timeout: config.llm.timeoutMs });
+      const response = await model.invoke(messages, { timeout: config.llm.timeoutMs, signal });
       traceLog.debug('LLM invocation succeeded', {
         source: 'llmService#invokeWithRetryInternal',
         label,
@@ -137,29 +154,61 @@ async function invokeWithRetryInternal(
 }
 
 /**
- * Invokes the best configured model for a role, walking the role's fallback
- * chain when a provider's retries are exhausted. Returns plain text content.
+ * Invokes the best configured model for a role, with automatic fallback
+ * on rate-limit, context-limit, or provider unavailability.
+ * Returns text content plus detailed model switch info when failover occurs.
  */
-export async function invokeForRole(
+export async function invokeForRoleWithDetails(
   role: ModelRole,
   messages: BaseMessage[],
   queryId?: string,
-): Promise<string> {
+  preferredModel?: string,
+): Promise<{ content: string; modelSwitch?: ModelSwitchInfo }> {
   const traceLog = queryId ? withQueryId(log, queryId) : log;
-  const chain = resolveRoleChain(role);
+  const chain = resolveRoleChain(role, preferredModel);
   let lastError: unknown;
+  let firstFailedModel: string | null = null;
+  let firstFailReason: 'rate_limit' | 'context_limit' | 'model_unavailable' | 'unauthorized' | null = null;
+  let firstFailMessage: string = '';
 
-  for (const { provider, model } of chain) {
+  for (let idx = 0; idx < chain.length; idx++) {
+    const { provider, model, modelId } = chain[idx];
+    const currentModelName = modelId || provider;
     try {
-      const response = await invokeWithRetryInternal(model, messages, traceLog, `${role}@${provider}`);
-      return contentToString(response.content);
+      const response = await invokeWithRetryInternal(model, messages, traceLog, `${role}@${currentModelName}`);
+      const content = contentToString(response.content);
+
+      if (idx > 0 && firstFailedModel) {
+        return {
+          content,
+          modelSwitch: {
+            switched: true,
+            originalModel: firstFailedModel,
+            effectiveModel: currentModelName,
+            reason: firstFailReason || 'rate_limit',
+            message: firstFailMessage,
+          },
+        };
+      }
+
+      return { content };
     } catch (error: unknown) {
       lastError = error;
-      traceLog.warn('Provider exhausted for role — trying next in chain', {
-        source: 'llmService#invokeForRole',
+      const reason = classifyFailoverReason(error);
+      const errMsg = error instanceof Error ? error.message : String(error);
+
+      if (idx === 0) {
+        firstFailedModel = currentModelName;
+        firstFailReason = reason;
+        firstFailMessage = errMsg;
+      }
+
+      traceLog.warn('Provider failed for role — trying next in chain', {
+        source: 'llmService#invokeForRoleWithDetails',
         role,
-        provider,
-        error: error instanceof Error ? error.message : String(error),
+        provider: currentModelName,
+        failoverReason: reason,
+        error: errMsg,
       });
     }
   }
@@ -168,9 +217,38 @@ export async function invokeForRole(
 }
 
 /**
- * Invokes the configured LLM for general conversation with retry + fallback.
+ * Invokes the best configured model for a role, walking the role's fallback
+ * chain when a provider's retries are exhausted. Returns plain text content.
+ */
+export async function invokeForRole(
+  role: ModelRole,
+  messages: BaseMessage[],
+  queryId?: string,
+  preferredModel?: string,
+): Promise<string> {
+  const result = await invokeForRoleWithDetails(role, messages, queryId, preferredModel);
+  return result.content;
+}
+
+/**
+ * Invokes the configured LLM for general conversation with retry + fallback,
+ * returning full modelSwitch metadata when failover occurs.
+ */
+export async function invokeLLMWithDetails(
+  messages: BaseMessage[],
+  queryId?: string,
+  preferredModel?: string,
+): Promise<{ content: string; modelSwitch?: ModelSwitchInfo }> {
+  return invokeForRoleWithDetails(ModelRole.CHAT, messages, queryId, preferredModel);
+}
+
+/**
  * Back-compat wrapper over invokeForRole(CHAT).
  */
-export async function invokeLLM(messages: BaseMessage[], queryId?: string): Promise<string> {
-  return invokeForRole(ModelRole.CHAT, messages, queryId);
+export async function invokeLLM(
+  messages: BaseMessage[],
+  queryId?: string,
+  preferredModel?: string,
+): Promise<string> {
+  return invokeForRole(ModelRole.CHAT, messages, queryId, preferredModel);
 }

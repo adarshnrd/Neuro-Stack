@@ -12,6 +12,7 @@ import { runCommandTool } from '../tools/shellTools.js';
 import { WorkspaceWriteMode, PermissionMode, ModelRole } from '../enums/index.js';
 import { ApprovalBroker, WorkspaceSession } from '../types/workspaceTypes.js';
 import { OnboardingPacket, RunStatus } from '../types/stateStoreTypes.js';
+import { AgentLoopError } from '../errors/agentLoopError.js';
 import { createChildLogger } from '../logger/index.js';
 
 const log = createChildLogger('folderAgentService');
@@ -30,6 +31,10 @@ export interface FolderAgentOptions {
   snapshots?: boolean;
   /** Live progress callback (e.g. to stream over SSE). */
   onProgress?: (event: FolderProgress) => void;
+  /** Preferred AI model/provider to prioritize. */
+  preferredModel?: string;
+  /** Abort signal to cancel execution mid-loop. */
+  signal?: AbortSignal;
 }
 
 export interface FolderAgentRunResult {
@@ -48,8 +53,16 @@ function baseSystemPrompt(rootDir: string, projectMap?: ProjectMap): string {
     'You are NeuroStack operating as an autonomous coding agent inside a real project folder.',
     `Working directory: ${rootDir}`,
     '',
+    'Core Engineering Invariants (Gravitas + Caveman + Ponytail):',
+    '- Kill ceremony: Zero conversational filler. Answer first, payload verbatim.',
+    '- Ground before mutating: Read files and grep callers BEFORE editing. Never assume file state.',
+    '- Smallest complete change: Minimum surgical diff. Standard library & house patterns first (YAGNI).',
+    '- Never repeat failed attempts: If a tool or test fails, log it, diagnose root cause, and alter strategy.',
+    '- Completion needs evidence: Run tests or compiler commands to verify post-mutation. Self-review alone does not count.',
+    '- Debt protocol: Tag intentional limits with `// shortcut: <the limit>, <when to upgrade>`.',
+    '',
     'Tools (all scoped to this folder):',
-    '- `list_directory`, `read_file` to explore.',
+    '- `list_directory`, `read_file` (with optional startLine/endLine for progressive reads).',
     '- `write_file`, `delete_file` — these APPLY DIRECTLY to the folder.',
     '- `run_command` to run shell commands (install deps, build, run tests, etc.).',
     '',
@@ -114,7 +127,12 @@ async function markCompletedCriteria(store: StateStore, result: FolderAgentRunRe
     ]);
     const done = extractJsonArray(raw).map((t) => String(t).trim());
     if (done.length > 0) await store.markCriteriaDone(done);
-  } catch { /* best effort — leave criteria as-is */ }
+  } catch (error: unknown) {
+    log.debug('Failed to auto-mark criteria (best-effort)', {
+      source: 'folderAgentService#markCompletedCriteria',
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 function renderTaskWithCriteria(requirement: string, criteria: { text: string }[]): string {
@@ -180,7 +198,7 @@ export async function resumeFolderAgent(
 ): Promise<FolderAgentRunResult> {
   const store = new StateStore(rootDir);
   if (!(await store.exists())) {
-    throw new Error('No .neurostack state found in this folder — nothing to resume.');
+    throw new AgentLoopError('No .neurostack state found in this folder — nothing to resume.', { rootDir });
   }
 
   const priorState = await store.readState();
@@ -292,8 +310,27 @@ async function drive(
 
   try {
     const result = await workspaceContext.run(session, () =>
-      runAgentLoop(messages, tools, { onEvent, onHandoff, maxToolRounds: options.maxToolRounds }),
+      runAgentLoop(messages, tools, {
+        onEvent,
+        onHandoff,
+        maxToolRounds: options.maxToolRounds,
+        preferredModel: options.preferredModel,
+        signal: options.signal,
+      }),
     );
+
+    if (result.hitRoundCap || result.stalled) {
+      const reason = result.hitRoundCap
+        ? 'Hit maximum tool rounds before completion.'
+        : 'Stopped because the agent was repeating commands without progress.';
+      await store.appendOpenIssue(reason);
+      await finalizeSummary(store, requirement, result);
+      await store.updateState({ status: RunStatus.PAUSED });
+      await store.appendProgress({ type: 'paused', message: reason });
+      emit({ type: 'paused', message: reason });
+
+      return { ...result, status: RunStatus.PAUSED, stateDir: store.dir, resumed };
+    }
 
     await markCompletedCriteria(store, result);
     await finalizeSummary(store, requirement, result);
@@ -361,6 +398,11 @@ async function finalizeSummary(store: StateStore, requirement: string, result: A
 }
 
 function renderOnboarding(packet: OnboardingPacket): string {
+  const failureSection =
+    packet.sessionFailures && packet.sessionFailures.length > 0
+      ? ['', '## Prior Failures (DO NOT RETRY)', ...packet.sessionFailures.map((f) => `- ${f}`)]
+      : [];
+
   return [
     'RESUME — continue this task from where the previous session left off.',
     '',
@@ -371,6 +413,7 @@ function renderOnboarding(packet: OnboardingPacket): string {
     '',
     `## Remaining (${packet.pendingCriteria.length})`,
     packet.pendingCriteria.map((c) => `- [ ] ${c}`).join('\n') || '(none recorded)',
+    ...failureSection,
     '',
     `## Context summary\n${packet.summary || '(none)'}`,
     '',

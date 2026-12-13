@@ -40,4 +40,16 @@ describe('parseUserInput', () => {
     expect(result.isCommand).toBe(true);
     expect(result.args.requirement).toBe('');
   });
+
+  it('parses @PLAN and @GRILL commands with requirements', () => {
+    const planResult = parseUserInput('@PLAN Refactor database layer');
+    expect(planResult.isCommand).toBe(true);
+    expect(planResult.command).toBe(CommandName.PLAN);
+    expect(planResult.args.requirement).toBe('Refactor database layer');
+
+    const grillResult = parseUserInput('@grill Add OAuth login');
+    expect(grillResult.isCommand).toBe(true);
+    expect(grillResult.command).toBe(CommandName.GRILL);
+    expect(grillResult.args.requirement).toBe('Add OAuth login');
+  });
 });

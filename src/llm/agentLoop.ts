@@ -4,7 +4,15 @@ import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { Logger } from 'winston';
 import { LLMProvider, ModelRole } from '../enums/index.js';
 import { resolveRoleChain } from './modelRouter.js';
-import { contentToString, invokeForRole, invokeModelWithRetry, isExhaustionError, shouldFailOver } from './llmService.js';
+import {
+  classifyProviderError,
+  contentToString,
+  invokeForRole,
+  invokeModelWithRetry,
+  isExhaustionError,
+  ProviderErrorKind,
+  shouldFailOver,
+} from './llmService.js';
 import { createChildLogger, withQueryId } from '../logger/index.js';
 
 const log = createChildLogger('agentLoop');
@@ -45,6 +53,10 @@ export interface AgentLoopOptions {
   onEvent?: (event: AgentLoopEvent) => void | Promise<void>;
   /** Called when the coder loop fails over from one provider to another mid-task. */
   onHandoff?: (info: HandoffInfo) => void | Promise<void>;
+  /** Preferred model/provider to prioritize first in the tool-calling chain. */
+  preferredModel?: string;
+  /** Abort signal to cancel execution mid-loop. */
+  signal?: AbortSignal;
 }
 
 export interface AgentLoopEvent {
@@ -84,11 +96,19 @@ export async function runAgentLoop(
   const maxRounds = options.maxToolRounds ?? MAX_TOOL_ROUNDS;
 
   // Full coder provider chain — the loop fails over across these on exhaustion.
-  const chain = resolveRoleChain(ModelRole.CODER).filter((entry) => entry.model.bindTools);
+  // Step 1.8: resolveRoleChain handles preferredModel ordering directly.
+  const chain = resolveRoleChain(ModelRole.CODER, options.preferredModel).filter((entry) => entry.model.bindTools);
   if (chain.length === 0) {
     throw new Error('No CODER provider supports tool binding');
   }
   const toolsByName = new Map(tools.map((t) => [t.name, t]));
+
+  // Step 1.6: Structured ledger maintained by code to survive summarization
+  const ledger: AgentLedger = {
+    filesRead: new Map(),
+    filesChanged: new Map(),
+    commandsRun: [],
+  };
 
   const head: BaseMessage[] = [...initialMessages];
   // Each segment is one complete round: [AIMessage(tool_calls), ...ToolMessages].
@@ -118,7 +138,7 @@ export async function runAgentLoop(
   const compressOld = async (keepRecent: number): Promise<void> => {
     if (roundSegments.length > keepRecent) {
       const older = roundSegments.splice(0, roundSegments.length - keepRecent);
-      summaryMessage = await compressSegments(summaryMessage, older, options.queryId);
+      summaryMessage = await compressSegments(summaryMessage, older, ledger, options.queryId);
       compressed = true;
     }
   };
@@ -131,6 +151,10 @@ export async function runAgentLoop(
   const invokeCoder = async (round: number, wrapUpMessage: HumanMessage | null): Promise<AIMessage> => {
     const wrapUp = wrapUpMessage !== null;
     for (;;) {
+      if (options.signal?.aborted) {
+        throw new Error('Agent loop aborted');
+      }
+
       // Proactive fit: compress to the current provider's budget before calling,
       // so we don't waste a round discovering the transcript is too large.
       const budget = PROVIDER_CHAR_BUDGET[chain[providerIdx].provider] ?? DEFAULT_PROVIDER_BUDGET;
@@ -145,10 +169,15 @@ export async function runAgentLoop(
           transcript().concat(wrapUpMessage ? [wrapUpMessage] : []),
           options.queryId,
           `coder@${chain[providerIdx].provider}${wrapUp ? ':wrapup' : ''}`,
+          options.signal,
         )) as AIMessage;
       } catch (error: unknown) {
+        if (options.signal?.aborted) throw error;
         if (isExhaustionError(error)) lastExhaustionError = error;
-        if (!shouldFailOver(error)) throw error;
+        // invokeModelWithRetry already exhausted in-place retries for RETRYABLE errors (e.g. 503/timeout);
+        // fail over to the next provider instead of crashing the run when backups exist.
+        const canFailOver = shouldFailOver(error) || classifyProviderError(error) === ProviderErrorKind.RETRYABLE;
+        if (!canFailOver) throw error;
         // Every provider is spent. If any of them hit a quota, surface that so the
         // run PAUSES (resumable once limits reset) rather than failing on a bad key.
         if (providerIdx >= chain.length - 1) throw lastExhaustionError ?? error;
@@ -172,6 +201,11 @@ export async function runAgentLoop(
   };
 
   for (let round = 1; round <= maxRounds; round++) {
+    if (options.signal?.aborted) {
+      traceLog.info('Agent loop aborted by signal before round', { source: 'agentLoop#runAgentLoop', round });
+      throw new Error('Agent loop aborted');
+    }
+
     const response = await invokeCoder(round, null);
 
     const toolCalls = response.tool_calls ?? [];
@@ -190,9 +224,14 @@ export async function runAgentLoop(
     // another provider's content format (e.g. Groq rejects Gemini's block form).
     const segment: BaseMessage[] = [normalizeAssistant(response)];
     for (const call of toolCalls) {
+      if (options.signal?.aborted) {
+        traceLog.info('Agent loop aborted during tool execution', { source: 'agentLoop#runAgentLoop', round });
+        throw new Error('Agent loop aborted');
+      }
       toolCallCount++;
-      const result = await executeTool(toolsByName, call.name, call.args, traceLog);
+      const result = await executeTool(toolsByName, call.name, call.args, traceLog, options.signal);
       segment.push(new ToolMessage({ content: result, tool_call_id: call.id ?? `call_${toolCallCount}` }));
+      updateLedger(ledger, call.name, call.args, result, round);
     }
 
     // Stall guard: weaker models sometimes repeat the exact same call forever
@@ -272,22 +311,93 @@ function normalizeAssistant(msg: AIMessage): AIMessage {
 
 // ── Internals ──────────────────────────────────────────────────────────────────
 
+interface AgentLedger {
+  filesRead: Map<string, { lines: number; round: number }>;
+  filesChanged: Map<string, { action: 'edit' | 'write' | 'delete'; round: number }>;
+  commandsRun: { command: string; exitCode: string | number; round: number }[];
+}
+
+function updateLedger(
+  ledger: AgentLedger,
+  toolName: string,
+  rawArgs: unknown,
+  result: string,
+  round: number,
+): void {
+  const args = typeof rawArgs === 'object' && rawArgs !== null ? (rawArgs as Record<string, unknown>) : {};
+  const relativePath = typeof args.relativePath === 'string' ? args.relativePath : '';
+
+  if (toolName === 'read_file' && relativePath) {
+    const lineCount = result.split(/\r?\n/).length;
+    ledger.filesRead.set(relativePath, { lines: lineCount, round });
+  } else if (toolName === 'edit_file' && relativePath) {
+    ledger.filesChanged.set(relativePath, { action: 'edit', round });
+  } else if (toolName === 'write_file' && relativePath) {
+    ledger.filesChanged.set(relativePath, { action: 'write', round });
+  } else if (toolName === 'delete_file' && relativePath) {
+    ledger.filesChanged.set(relativePath, { action: 'delete', round });
+  } else if (toolName === 'run_command' && typeof args.command === 'string') {
+    let exitCode: string | number = 'unknown';
+    const exitMatch = result.match(/\[exit (\d+)\]/);
+    if (exitMatch) {
+      exitCode = parseInt(exitMatch[1], 10);
+    } else if (result.includes('[TIMED OUT]')) {
+      exitCode = 'TIMED OUT';
+    }
+    ledger.commandsRun.push({ command: args.command, exitCode, round });
+    if (ledger.commandsRun.length > 10) {
+      ledger.commandsRun.shift();
+    }
+  }
+}
+
+function formatLedger(ledger: AgentLedger): string {
+  const changedStr =
+    ledger.filesChanged.size > 0
+      ? Array.from(ledger.filesChanged.entries())
+          .map(([p, info]) => `${p} (${info.action}, round ${info.round})`)
+          .join(', ')
+      : '(none)';
+
+  const readStr =
+    ledger.filesRead.size > 0 ? Array.from(ledger.filesRead.keys()).join(', ') : '(none)';
+
+  const commandsStr =
+    ledger.commandsRun.length > 0
+      ? ledger.commandsRun
+          .map((c) => `${c.command} -> exit ${c.exitCode} (round ${c.round})`)
+          .join('; ')
+      : '(none)';
+
+  return [
+    '[Earlier work, compressed]',
+    `Files changed so far: ${changedStr}`,
+    `Files read so far: ${readStr}`,
+    `Last commands: ${commandsStr}`,
+  ].join('\n');
+}
+
 async function executeTool(
   toolsByName: Map<string, StructuredToolInterface>,
   name: string,
   args: unknown,
   traceLog: Logger,
+  signal?: AbortSignal,
 ): Promise<string> {
   const selectedTool = toolsByName.get(name);
   if (!selectedTool) return `Error: unknown tool "${name}"`;
 
   try {
-    const result = await selectedTool.invoke(args ?? {});
+    const result = await selectedTool.invoke(args ?? {}, { signal });
     const text = typeof result === 'string' ? result : JSON.stringify(result);
-    return text.length > TOOL_RESULT_MAX_CHARS
-      ? `${text.slice(0, TOOL_RESULT_MAX_CHARS)}\n…[truncated ${text.length - TOOL_RESULT_MAX_CHARS} chars]`
-      : text;
+    if (text.length > TOOL_RESULT_MAX_CHARS) {
+      const head = text.slice(0, 2_000);
+      const tail = text.slice(-(TOOL_RESULT_MAX_CHARS - 2_000));
+      return `${head}\n\n… [truncated ${text.length - TOOL_RESULT_MAX_CHARS} characters of intermediate output] …\n\n${tail}`;
+    }
+    return text;
   } catch (error: unknown) {
+    if (signal?.aborted) throw error;
     const message = error instanceof Error ? error.message : String(error);
     traceLog.warn('Tool execution failed — feeding error back to model', {
       source: 'agentLoop#executeTool',
@@ -299,7 +409,13 @@ async function executeTool(
 }
 
 function charCount(messages: BaseMessage[]): number {
-  return messages.reduce((total, m) => total + contentToString(m.content).length, 0);
+  return messages.reduce((total, m) => {
+    let count = contentToString(m.content).length;
+    if (m instanceof AIMessage && m.tool_calls && m.tool_calls.length > 0) {
+      count += JSON.stringify(m.tool_calls).length;
+    }
+    return total + count;
+  }, 0);
 }
 
 function renderSegments(segments: BaseMessage[][]): string {
@@ -319,21 +435,31 @@ function renderSegments(segments: BaseMessage[][]): string {
 async function compressSegments(
   previousSummary: HumanMessage | null,
   segments: BaseMessage[][],
+  ledger: AgentLedger,
   queryId?: string,
 ): Promise<HumanMessage> {
   const rendered = renderSegments(segments).slice(0, 40_000);
   const prior = previousSummary ? `Previous summary:\n${contentToString(previousSummary.content)}\n\n` : '';
+  const ledgerHeader = formatLedger(ledger);
 
-  const summary = await invokeForRole(
-    ModelRole.SUMMARIZER,
-    [
-      new SystemMessage(
-        'You compress agent work transcripts. Preserve: files read/written/deleted, key findings, decisions made, and outstanding work. Be terse but complete.',
-      ),
-      new HumanMessage(`${prior}Transcript to compress:\n${rendered}`),
-    ],
-    queryId,
-  );
+  let summary = '(summary unavailable)';
+  try {
+    summary = await invokeForRole(
+      ModelRole.SUMMARIZER,
+      [
+        new SystemMessage(
+          'You compress agent work transcripts. Preserve: files read/written/deleted, key findings, decisions made, and outstanding work. Be terse but complete.',
+        ),
+        new HumanMessage(`${prior}Transcript to compress:\n${rendered}`),
+      ],
+      queryId,
+    );
+  } catch (error: unknown) {
+    log.warn('Summarizer call failed — continuing with ledger only', {
+      source: 'agentLoop#compressSegments',
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
 
-  return new HumanMessage(`[Progress summary of earlier tool activity — compressed]\n${summary}`);
+  return new HumanMessage(`${ledgerHeader}\nSummary: ${summary}`);
 }

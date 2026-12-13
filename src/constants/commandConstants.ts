@@ -4,38 +4,82 @@
 export const AGENT_USAGE_GUIDE: string = [
   '## ⚡ @AGENT — Usage',
   '',
-  'Please provide a requirement description after `@AGENT`:',
+  'Provide a requirement description after `@AGENT`:',
   '',
   '```',
   '@AGENT Create a user authentication system with JWT tokens',
   '```',
   '',
   '**Workflow:**',
-  '1. Analyzes your requirement',
-  '2. Asks clarifying questions (if needed)',
-  '3. Generates a structured technical plan',
-  '4. Waits for your approval',
-  '5. Generates production-ready code',
-  '6. Suggests creating a PR with `@CREATE_PR`',
+  '1. Analyze requirement & effort tier (Tier 0 / 1 / 2)',
+  '2. Grounding & caller reconnaissance (read before write)',
+  '3. Scope-fenced task contract formulation',
+  '4. Surgical implementation (smallest complete change)',
+  '5. Evidence verification & completion summary',
 ].join('\n');
 
 /**
  * Description for the @AGENT command.
  */
-export const AGENT_COMMAND_DESCRIPTION: string = 'Analyze a requirement and generate production-ready code with a structured plan.';
+export const AGENT_COMMAND_DESCRIPTION: string = 'Analyze requirement, formulate a scoped contract, and generate surgical production code.';
+
+/**
+ * Description and usage guide for the @PLAN command.
+ */
+export const PLAN_COMMAND_DESCRIPTION: string = 'Formulate an evidence-grounded, YAGNI-compliant technical plan before mutating any code.';
+
+export const PLAN_USAGE_GUIDE: string = [
+  '## 📋 @PLAN — Plan Mode',
+  '',
+  'Formulates a structured, architecture-grounded implementation blueprint before writing any code.',
+  '',
+  '```',
+  '@PLAN Add rate-limiting middleware to auth endpoints with Redis support',
+  '```',
+  '',
+  '**Principles Applied:**',
+  '- **Codebase Grounding** (Gravitas): Maps existing symbols, callers, and dependencies first.',
+  '- **Anti-Overengineering** (Ponytail): YAGNI-first. Documents what was deliberately skipped.',
+  '- **Scope Fencing**: Explicit allowed write scope whitelist to prevent runaway mutations.',
+  '- **Concise Specification** (Caveman): Dense execution order and verifiable acceptance criteria.',
+].join('\n');
+
+/**
+ * Description and usage guide for the @GRILL command.
+ */
+export const GRILL_COMMAND_DESCRIPTION: string = 'Interview the user with sharp, adversarial clarifying questions to surface tradeoffs and invariants.';
+
+export const GRILL_USAGE_GUIDE: string = [
+  '## 🎯 @GRILL — Grill Mode',
+  '',
+  'Interviews you with high-leverage clarifying questions to nail down edge cases, constraints, and non-goals before designing.',
+  '',
+  '```',
+  '@GRILL We want to support multi-tenant team accounts with role-based permissions',
+  '```',
+  '',
+  '**Principles Applied:**',
+  '- **Virtual Specialized Roles**: CEO, Eng, and Design review lenses.',
+  '- **Zero Hidden Confusion**: Don\'t assume, don\'t guess silently — surface tradeoffs upfront.',
+  '- **Scope Boundary Enforcement**: Separates MUST-HAVE from NICE-TO-HAVE and NON-GOALS before coding.',
+].join('\n');
 
 /**
  * System-prompt section describing the workspace tools available to the
  * @AGENT tool loop and the rules for using them.
  */
 export const AGENT_TOOL_GUIDANCE: string = [
-  '## Tool Usage',
-  'You have tools to explore and modify the workspace: `list_directory`, `read_file`, `write_file`, `delete_file`.',
-  '- Ground every change in reality: list and read the relevant files BEFORE writing.',
-  '- `write_file` replaces the entire file — always write complete file contents.',
-  '- File writes are STAGED for human review. Never claim changes are applied; say they await review.',
-  '- If a tool returns an error, adjust your approach and continue rather than giving up.',
-  '- When finished, summarize what you changed and why.',
+  '## Workspace Tool Execution Invariants',
+  'Tools available: `read_file`, `edit_file`, `write_file`, `delete_file`, `list_directory`, `search_code`, `find_files`, and `run_command` (folder mode).',
+  '- Ground before mutating: Read files and use search_code to grep callers BEFORE editing.',
+  '- edit_file: Preferred tool for updating existing files. Replaces an exact, unique occurrence of oldText with newText.',
+  '- write_file: Use ONLY for creating new files or when a file has been fully read in this run. Staged into active changeset for review.',
+  '- read_file: Reads targeted lines with line numbers and progressive paging (max 250 lines per call).',
+  '- search_code: Search regex patterns across project files (capped at 100 matches). Skips ignored folders automatically.',
+  '- find_files: Match files by glob pattern (capped at 200 paths).',
+  '- Stay in scope: Modify only files within the declared task scope.',
+  '- Never repeat failures: If a tool errors, diagnose root cause and change approach.',
+  '- Output: Terse summary with what changed, evidence, why, and shortcut debt.',
 ].join('\n');
 
 // ─── PR lifecycle command descriptions ────────────────────────────────────────

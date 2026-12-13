@@ -20,7 +20,8 @@ export class GitService {
       log.debug('Branch created successfully', { source: 'gitService#createBranch', durationMs: Date.now() - startTime });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
-      log.error('Failed to create branch', { source: 'gitService#createBranch', error: message, branchName });
+      const stack = error instanceof Error ? error.stack : undefined;
+      log.error('Failed to create branch', { source: 'gitService#createBranch', error: message, stack, branchName });
       throw new GitOperationError('checkoutLocalBranch', message, { branchName });
     }
   }
@@ -33,7 +34,8 @@ export class GitService {
       log.debug('Branch checked out successfully', { source: 'gitService#checkoutBranch', durationMs: Date.now() - startTime });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
-      log.error('Failed to checkout branch', { source: 'gitService#checkoutBranch', error: message, branchName });
+      const stack = error instanceof Error ? error.stack : undefined;
+      log.error('Failed to checkout branch', { source: 'gitService#checkoutBranch', error: message, stack, branchName });
       throw new GitOperationError('checkout', message, { branchName });
     }
   }
@@ -46,7 +48,8 @@ export class GitService {
       log.debug('Files staged successfully', { source: 'gitService#stageFiles', durationMs: Date.now() - startTime });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
-      log.error('Failed to stage files', { source: 'gitService#stageFiles', error: message, files });
+      const stack = error instanceof Error ? error.stack : undefined;
+      log.error('Failed to stage files', { source: 'gitService#stageFiles', error: message, stack, files });
       throw new GitOperationError('add', message, { files });
     }
   }
@@ -58,9 +61,10 @@ export class GitService {
       await this.git.commit(message);
       log.debug('Changes committed successfully', { source: 'gitService#commitChanges', durationMs: Date.now() - startTime });
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error);
-      log.error('Failed to commit changes', { source: 'gitService#commitChanges', error: message });
-      throw new GitOperationError('commit', message, { message });
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      const stack = error instanceof Error ? error.stack : undefined;
+      log.error('Failed to commit changes', { source: 'gitService#commitChanges', error: errorMessage, stack });
+      throw new GitOperationError('commit', errorMessage, { commitMessage: message });
     }
   }
 
@@ -72,7 +76,8 @@ export class GitService {
       log.debug('Branch pushed successfully', { source: 'gitService#pushBranch', durationMs: Date.now() - startTime });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
-      log.error('Failed to push branch', { source: 'gitService#pushBranch', error: message, branchName });
+      const stack = error instanceof Error ? error.stack : undefined;
+      log.error('Failed to push branch', { source: 'gitService#pushBranch', error: message, stack, branchName });
       throw new GitOperationError('push', message, { branchName });
     }
   }

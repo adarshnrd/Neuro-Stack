@@ -22,6 +22,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const res = await fetch(url);
       if (res.status === 401) { window.location.href = '/signin'; return; }
       const data = await res.json();
+      if (!res.ok) {
+        currentPathEl.textContent = data.content || 'Failed to browse.';
+        return;
+      }
       currentPathEl.textContent = data.current;
       el('parent-btn').dataset.path = data.parent || '';
       el('parent-btn').disabled = !data.parent;

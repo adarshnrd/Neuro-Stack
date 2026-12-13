@@ -33,6 +33,12 @@ export interface WorkspaceSession {
    * overwriting or deleting it (filesystem-level undo; the non-git safety net).
    */
   onSnapshot?: (relPath: string, absPath: string) => Promise<void>;
+  /**
+   * Whitelist of relative file paths/patterns allowed to be mutated.
+   * If defined and non-empty, file write/delete operations targeting paths
+   * outside this scope are rejected.
+   */
+  allowedWriteScope?: string[];
 }
 
 /** Lightweight project map produced by indexing a workspace folder. */

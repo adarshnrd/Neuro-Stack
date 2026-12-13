@@ -1,4 +1,4 @@
-import { Octokit } from '@octokit/rest';
+import { Octokit, RestEndpointMethodTypes } from '@octokit/rest';
 import { createAppAuth } from '@octokit/auth-app';
 import { config } from '../config/index.js';
 import { GitHubApiError } from '../errors/gitError.js';
@@ -6,6 +6,8 @@ import { createChildLogger } from '../logger/index.js';
 import { MergeMethod, ReviewEvent } from '../enums/gitEnum.js';
 
 const log = createChildLogger('githubService');
+
+export type PullRequestResponse = RestEndpointMethodTypes['pulls']['get']['response']['data'];
 
 /** Octokit errors carry the HTTP status; anything else maps to 500. */
 function httpStatusOf(error: unknown): number {
@@ -41,7 +43,7 @@ export class GitHubService {
     });
   }
 
-  public async createPullRequest(title: string, head: string, base: string, body: string) {
+  public async createPullRequest(title: string, head: string, base: string, body: string): Promise<{ number: number; url: string }> {
     const startTime = Date.now();
     try {
       log.info('Creating pull request', { source: 'githubService#createPullRequest', title, head, base });
@@ -60,13 +62,14 @@ export class GitHubService {
       };
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
+      const stack = error instanceof Error ? error.stack : undefined;
       const status = httpStatusOf(error);
-      log.error('Failed to create PR', { source: 'githubService#createPullRequest', error: message });
+      log.error('Failed to create PR', { source: 'githubService#createPullRequest', error: message, stack });
       throw new GitHubApiError('createPR', message, status, { head, base });
     }
   }
 
-  public async getPullRequest(prNumber: number) {
+  public async getPullRequest(prNumber: number): Promise<PullRequestResponse> {
     const startTime = Date.now();
     try {
       log.info('Fetching pull request', { source: 'githubService#getPullRequest', prNumber });
@@ -79,8 +82,9 @@ export class GitHubService {
       return data;
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
+      const stack = error instanceof Error ? error.stack : undefined;
       const status = httpStatusOf(error);
-      log.error('Failed to get PR', { source: 'githubService#getPullRequest', error: message });
+      log.error('Failed to get PR', { source: 'githubService#getPullRequest', error: message, stack });
       throw new GitHubApiError('getPR', message, status, { prNumber });
     }
   }
@@ -97,18 +101,19 @@ export class GitHubService {
           format: 'diff',
         },
       });
-      const diffStr = data as unknown as string;
+      const diffStr = typeof data === 'string' ? data : (data as unknown as string);
       log.debug('PR diff fetched successfully', { source: 'githubService#getPullRequestDiff', diffLength: diffStr.length, durationMs: Date.now() - startTime });
       return diffStr;
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
+      const stack = error instanceof Error ? error.stack : undefined;
       const status = httpStatusOf(error);
-      log.error('Failed to get PR diff', { source: 'githubService#getPullRequestDiff', error: message });
+      log.error('Failed to get PR diff', { source: 'githubService#getPullRequestDiff', error: message, stack });
       throw new GitHubApiError('getPRDiff', message, status, { prNumber });
     }
   }
 
-  public async submitReview(prNumber: number, body: string, event: ReviewEvent) {
+  public async submitReview(prNumber: number, body: string, event: ReviewEvent): Promise<void> {
     const startTime = Date.now();
     try {
       log.info('Submitting PR review', { source: 'githubService#submitReview', prNumber, event });
@@ -122,13 +127,14 @@ export class GitHubService {
       log.debug('PR review submitted successfully', { source: 'githubService#submitReview', durationMs: Date.now() - startTime });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
+      const stack = error instanceof Error ? error.stack : undefined;
       const status = httpStatusOf(error);
-      log.error('Failed to submit review', { source: 'githubService#submitReview', error: message });
+      log.error('Failed to submit review', { source: 'githubService#submitReview', error: message, stack });
       throw new GitHubApiError('submitReview', message, status, { prNumber, event });
     }
   }
 
-  public async mergePullRequest(prNumber: number, method: MergeMethod = MergeMethod.MERGE) {
+  public async mergePullRequest(prNumber: number, method: MergeMethod = MergeMethod.MERGE): Promise<void> {
     const startTime = Date.now();
     try {
       log.info('Merging PR', { source: 'githubService#mergePullRequest', prNumber, method });
@@ -141,8 +147,9 @@ export class GitHubService {
       log.debug('PR merged successfully', { source: 'githubService#mergePullRequest', durationMs: Date.now() - startTime });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
+      const stack = error instanceof Error ? error.stack : undefined;
       const status = httpStatusOf(error);
-      log.error('Failed to merge PR', { source: 'githubService#mergePullRequest', error: message });
+      log.error('Failed to merge PR', { source: 'githubService#mergePullRequest', error: message, stack });
       throw new GitHubApiError('mergePR', message, status, { prNumber, method });
     }
   }

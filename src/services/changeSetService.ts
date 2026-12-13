@@ -80,21 +80,29 @@ export class ChangeSetService {
   /**
    * Initialize a new pending changeset and persist it.
    */
-  public async createChangeSet(sessionId: string): Promise<ChangeSet> {
+  public async createChangeSet(sessionId: string, allowedWriteScope?: string[]): Promise<ChangeSet> {
     const changeSet: ChangeSet = {
       changeSetId: uuidv4(),
       sessionId,
       status: ChangeSetStatus.PENDING,
       files: [],
       comments: [],
+      allowedWriteScope,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
 
     this.inMemoryStore.set(changeSet.changeSetId, changeSet);
     await this.saveToDisk(changeSet);
-    log.info('Created new changeset', { source: 'changeSetService#createChangeSet', changeSetId: changeSet.changeSetId });
+    log.info('Created new changeset', { source: 'changeSetService#createChangeSet', changeSetId: changeSet.changeSetId, allowedWriteScope });
     return changeSet;
+  }
+
+  /**
+   * Returns the allowed write scope for a changeset, if defined.
+   */
+  public getAllowedWriteScope(changeSetId: string): string[] | undefined {
+    return this.inMemoryStore.get(changeSetId)?.allowedWriteScope;
   }
 
   /**
@@ -104,23 +112,19 @@ export class ChangeSetService {
     changeSetId: string,
     filePath: string,
     originalContent: string,
-    proposedContent: string
+    proposedContent: string,
+    status: FileChangeStatus = originalContent ? FileChangeStatus.MODIFIED : FileChangeStatus.ADDED
   ): Promise<void> {
     const changeSet = this.inMemoryStore.get(changeSetId);
     if (!changeSet) {
       throw new Error(`ChangeSet not found: ${changeSetId}`);
     }
 
+    const normalizedFilePath = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
     const diffLines = computeLineDiff(originalContent, proposedContent);
-    let status = FileChangeStatus.MODIFIED;
-    if (!originalContent && proposedContent) {
-      status = FileChangeStatus.ADDED;
-    } else if (originalContent && !proposedContent) {
-      status = FileChangeStatus.DELETED;
-    }
 
     const fileChange: FileChange = {
-      filePath,
+      filePath: normalizedFilePath,
       originalContent,
       proposedContent,
       diffLines,
@@ -128,7 +132,9 @@ export class ChangeSetService {
     };
 
     // Replace if same file added again during same session
-    const existingIndex = changeSet.files.findIndex(f => f.filePath === filePath);
+    const existingIndex = changeSet.files.findIndex(
+      (f) => f.filePath.replace(/\\/g, '/').replace(/^\.\//, '') === normalizedFilePath,
+    );
     if (existingIndex >= 0) {
       changeSet.files[existingIndex] = fileChange;
     } else {
@@ -167,7 +173,10 @@ export class ChangeSetService {
    * the changeset, not written to disk until accepted).
    */
   public getStagedContent(changeSetId: string, filePath: string): string | undefined {
-    const change = this.inMemoryStore.get(changeSetId)?.files.find((f) => f.filePath === filePath);
+    const normalizedTarget = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+    const change = this.inMemoryStore
+      .get(changeSetId)
+      ?.files.find((f) => f.filePath.replace(/\\/g, '/').replace(/^\.\//, '') === normalizedTarget);
     if (!change) return undefined;
     return change.status === FileChangeStatus.DELETED ? '' : change.proposedContent;
   }
@@ -220,6 +229,31 @@ export class ChangeSetService {
     // Re-applying an accepted/rejected changeset would overwrite newer work with stale content
     if (changeSet.status !== ChangeSetStatus.PENDING && changeSet.status !== ChangeSetStatus.REVISION_REQUESTED) {
       throw new Error(`ChangeSet is already ${changeSet.status}.`);
+    }
+
+    // Pre-pass: conflict check against disk before modifying anything
+    const conflicts: string[] = [];
+    for (const file of changeSet.files) {
+      const fullPath = resolveInsideRoot(config.workspace.path, file.filePath);
+      const exists = await fileExists(fullPath);
+      if (file.status === FileChangeStatus.ADDED) {
+        if (exists) {
+          conflicts.push(file.filePath);
+        }
+      } else {
+        if (!exists) {
+          conflicts.push(file.filePath);
+        } else {
+          const currentContent = await fs.readFile(fullPath, 'utf-8');
+          if (currentContent !== file.originalContent) {
+            conflicts.push(file.filePath);
+          }
+        }
+      }
+    }
+
+    if (conflicts.length > 0) {
+      throw new Error(`Conflict detected: the following files have changed on disk: ${conflicts.join(', ')}`);
     }
 
     for (const file of changeSet.files) {

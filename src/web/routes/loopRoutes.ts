@@ -3,10 +3,14 @@ import { startRun, resumeRun } from '../../services/agentLoopService.js';
 import { taskSpecFromRequirement, loadTaskSpec } from '../../services/taskSpecService.js';
 import { findSessionById } from '../../database/sessionRepository.js';
 import { LoopProgressEvent, LoopRunResult } from '../../types/agentTaskTypes.js';
+import { requireAdmin } from '../middleware/authMiddleware.js';
 import { createChildLogger } from '../../logger/index.js';
 
 const router = express.Router();
 const log = createChildLogger('loopRoutes');
+
+// The agent loop executes code on this host — admins only.
+router.use('/api/loop', requireAdmin);
 
 // Each iteration is several LLM calls — never let a client request an unbounded run
 const MAX_ITERATIONS_LIMIT = 10;
